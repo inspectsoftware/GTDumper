@@ -22,6 +22,9 @@ API = "https://discord.com/api/v10"
 GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json"
 AKAMAI_BASE = "https://ubistatic-a.akamaihd.net/0098"
 LEAKS, SPRITES, CODE, INFO = "item-leaks", "sprites", "code-diffs", "items-info"
+GAMEDATA, STATUS = "gamedata", "servers-status"
+FALLBACK = {GAMEDATA: CODE, STATUS: INFO}
+STATUS_CATEGORIES = {"SERVER", "WOTD"}
 UNRELEASED = "UNRELEASED_PRE_RELEASE"
 SHADE = {"LEAK": 0xF0F0F0, "CRITICAL": 0xD0D0D0, "FEATURE": 0xB9B9B9, "UPDATE": 0x6F6F6F, "INFO": 0x3A3A3A}
 POSTED_FROM_OWN_TABLE = {"GAMEDATA", "SPRITE_UPDATE"}
@@ -90,6 +93,8 @@ def event_channel(ev: dict[str, Any]) -> str | None:
         return LEAKS
     if ev["category"] in ("BINARY", "BETA_SERVER"):
         return CODE
+    if ev["category"] in STATUS_CATEGORIES:
+        return STATUS
     return INFO
 
 
@@ -179,7 +184,7 @@ class DiscordBot:
         self.guild_id = category["guild_id"]
         channels = await self.api("GET", f"/guilds/{self.guild_id}/channels")
         self.channels = {c["name"]: c["id"] for c in channels if c.get("parent_id") == category_id and c["type"] in (0, 5)}
-        missing = [n for n in (LEAKS, SPRITES, CODE, INFO) if n not in self.channels]
+        missing = [n for n in (LEAKS, SPRITES, CODE, INFO, GAMEDATA, STATUS) if n not in self.channels]
         if missing:
             log.warning("discord category %s has no channel named %s; posting those to %s", category_id, missing, INFO)
         await self.api("PUT", f"/applications/{self.app_id}/guilds/{self.guild_id}/commands", COMMANDS)
@@ -242,7 +247,7 @@ class DiscordBot:
             beat.cancel()
 
     async def post(self, channel: str, payload: dict[str, Any], files: Files | None = None) -> None:
-        channel_id = self.channels.get(channel) or self.channels.get(INFO)
+        channel_id = self.channels.get(channel) or self.channels.get(FALLBACK.get(channel, INFO)) or self.channels.get(INFO)
         if not channel_id:
             return
         payload.setdefault("allowed_mentions", {"parse": []})
@@ -355,7 +360,7 @@ class DiscordBot:
                 content += block
                 if truncated:
                     files = [(f"{Path(name).stem}.diff", diff.encode("utf-8"), "text/plain")]
-            await self.post(CODE, {"content": content[:MAX_CONTENT]}, files)
+            await self.post(GAMEDATA, {"content": content[:MAX_CONTENT]}, files)
             self.db.set_setting("discord_cursor_gamedata_diffs", r["id"])
 
     async def post_items(self, rows: list[dict[str, Any]]) -> None:

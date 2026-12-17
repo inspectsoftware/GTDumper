@@ -1,4 +1,4 @@
-from gtdumper.alerts.discord_bot import CODE, INFO, LEAKS, chunk_lines, code_block, event_channel
+from gtdumper.alerts.discord_bot import CODE, INFO, LEAKS, STATUS, chunk_lines, code_block, event_channel
 
 
 def ev(severity, category, title="t"):
@@ -10,6 +10,8 @@ assert event_channel(ev("FEATURE", "GAMEDATA")) is None
 assert event_channel(ev("UPDATE", "SERVER", "server_data.php `meta` Token Rotated")) is None
 assert event_channel(ev("FEATURE", "BINARY")) == CODE
 assert event_channel(ev("CRITICAL", "STORE_RELEASE")) == INFO
+assert event_channel(ev("CRITICAL", "SERVER", "Maintenance started")) == STATUS
+assert event_channel(ev("INFO", "WOTD")) == STATUS
 
 block, truncated = code_block("diff", "+a\n" * 2000, 500)
 assert truncated and len(block) <= 500 and block.startswith("```diff\n") and block.endswith("\n```")
