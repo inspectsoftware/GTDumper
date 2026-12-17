@@ -302,6 +302,7 @@ async def scan_bucket_assets_and_diff(
 
     known_paths = db.known_asset_paths()
     has_reference = bool(config.gt_dir) or bool(known_paths)
+    item_sheets = {Path(it.texture).name for it in items_bundle.items if it.texture} if items_bundle else set()
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
         head_results = await asyncio.gather(
@@ -328,7 +329,7 @@ async def scan_bucket_assets_and_diff(
             need_dl = False
 
             if local_base is None:
-                if apath.endswith(".rttex") and has_reference and apath not in known_paths:
+                if apath.endswith(".rttex") and has_reference and apath not in known_paths and Path(apath).name not in item_sheets:
                     new_n_plus_1_sheets.append(res)
                 if not cached_file.exists() or mut["changed"]:
                     need_dl = True
