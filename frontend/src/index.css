@@ -1,0 +1,110 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #0b0b0b;
+  --color-bg2: #141414;
+  --color-sel: #3a3a3a;
+  --color-line: #2b2b2b;
+  --color-dim: #6f6f6f;
+  --color-fg: #b9b9b9;
+  --color-hi: #f0f0f0;
+  --font-sans: 'JetBrains Mono', ui-monospace, monospace;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    background: var(--color-bg);
+    color: var(--color-fg);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.55;
+    font-variant-ligatures: none;
+  }
+
+  ::selection {
+    background: var(--color-hi);
+    color: var(--color-bg);
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 1px solid var(--color-hi);
+    outline-offset: 1px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--color-bg);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #2e2e2e;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #444;
+  }
+}
+
+@utility inv {
+  background: var(--color-hi);
+  color: var(--color-bg);
+}
+
+@utility lnk {
+  color: var(--color-hi);
+  text-decoration: underline;
+  text-decoration-color: var(--color-dim);
+  text-underline-offset: 3px;
+  &:hover {
+    background: var(--color-hi);
+    color: var(--color-bg);
+    text-decoration: none;
+  }
+}
+
+@utility cursor-blink {
+  &::after {
+    content: '█';
+    animation: blink 1s steps(1) infinite;
+  }
+}
+
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+.pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.checker-bg {
+  background-color: #111;
+  background-image:
+    linear-gradient(45deg, #1b1b1b 25%, transparent 25%),
+    linear-gradient(-45deg, #1b1b1b 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #1b1b1b 75%),
+    linear-gradient(-45deg, transparent 75%, #1b1b1b 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}

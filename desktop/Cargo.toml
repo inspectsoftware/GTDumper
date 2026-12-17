@@ -1,0 +1,17 @@
+[package]
+name = "gtdumper-desktop"
+version = "2.0.0"
+edition = "2021"
+
+[[bin]]
+name = "GTDumper"
+path = "src/main.rs"
+
+[dependencies]
+tao = "0.31"
+wry = "0.48"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

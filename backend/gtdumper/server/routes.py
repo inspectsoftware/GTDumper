@@ -1,0 +1,522 @@
+"""All REST API, WebSocket, PNG sprite streaming & Diff Studio routes for GTDumper."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from aiohttp import WSMsgType, web
+from PIL import Image
+
+from ..alerts.webhooks import send_discord_webhook
+from ..parsers.binary_diff import analyze_binary_bytes, diff_binaries
+from ..parsers.gamedata import diff_gamedata_dirs
+from ..parsers.items_dat import diff_items_dat, parse_items_dat_bytes
+from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
+from ..parsers.sprite_diff import diff_rttex_sheets, scan_unmapped_sprites
+from ..trackers.scheduler import IntelligenceHub
+
+# Lightweight LRU-style sheet cache (sheet_path + mtime -> decoded PIL Image)
+_SHEET_CACHE: dict[tuple[str, float], Image.Image] = {}
+
+
+def _load_decoded_sheet(path: Path) -> Image.Image:
+    mtime = path.stat().st_mtime
+    key = (str(path), mtime)
+    if key in _SHEET_CACHE:
+        return _SHEET_CACHE[key]
+    if len(_SHEET_CACHE) > 28:
+        _SHEET_CACHE.pop(next(iter(_SHEET_CACHE)))
+    img, _ = decode_rttex_file(path)
+    _SHEET_CACHE[key] = img
+    return img
+
+
+def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
+    cfg = hub.config
+    db = hub.db
+
+    # ---------------- Overview ----------------
+    async def api_overview(request: web.Request) -> web.Response:
+        telemetry = db.get_latest_telemetry()
+        item_stats = db.get_items_stats()
+        buckets = db.list_cdn_buckets()
+        unreleased = db.list_sprite_diffs(classification="UNRELEASED_PRE_RELEASE", limit=12)
+        all_sprite_diffs = db.list_sprite_diffs(limit=200)
+        gd_diffs = db.list_gamedata_diffs(limit=20)
+        events = db.list_events(limit=35)
+        snaps = db.list_snapshots(kind="items_dat", limit=5)
+
+        unreleased_count = sum(1 for d in all_sprite_diffs if d["classification"] == "UNRELEASED_PRE_RELEASE")
+        staging_buckets = [b for b in buckets if not b["is_live_installer"]]
+
+        return web.json_response({
+            "version": "2.0.0",
+            "gt_dir": str(cfg.gt_dir) if cfg.gt_dir else None,
+            "scan_status": hub.scan_status,
+            "telemetry": telemetry,
+            "items": {
+                **item_stats,
+                "latest_snapshot": snaps[0] if snaps else None,
+            },
+            "prerelease": {
+                "unreleased_sprites_count": unreleased_count,
+                "total_sprite_diffs": len(all_sprite_diffs),
+                "cdn_buckets_count": len(buckets),
+                "staging_buckets_count": len(staging_buckets),
+                "gamedata_diffs_count": len(gd_diffs),
+                "recent_unreleased": unreleased,
+                "buckets": buckets,
+            },
+            "gamedata_counts": hub.local.gamedata_snapshot.get("counts", {}),
+            "events": events,
+            "ws_clients": len(hub.ws_clients),
+        })
+
+    # ---------------- Events & WebSocket ----------------
+    async def api_events(request: web.Request) -> web.Response:
+        limit = min(int(request.query.get("limit", "100")), 500)
+        severity = request.query.get("severity") or None
+        category = request.query.get("category") or None
+        return web.json_response({"events": db.list_events(limit=limit, severity=severity, category=category)})
+
+    async def ws_events(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=25)
+        await ws.prepare(request)
+        hub.ws_clients.add(ws)
+        await ws.send_str(json.dumps({"type": "hello", "data": {"status": hub.scan_status}}))
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT and msg.data == "ping":
+                    await ws.send_str(json.dumps({"type": "pong", "ts": time.time()}))
+        finally:
+            hub.ws_clients.discard(ws)
+        return ws
+
+    # ---------------- Manual Scan Actions ----------------
+    async def api_sync_local(request: web.Request) -> web.Response:
+        res = await hub.run_local_sync()
+        return web.json_response(res)
+
+    async def api_poll_telemetry(request: web.Request) -> web.Response:
+        res = await hub.run_telemetry_poll()
+        return web.json_response(res)
+
+    async def api_hunt_cdn(request: web.Request) -> web.Response:
+        body: dict[str, Any] = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        days_back = int(body.get("days_back", 2))
+        days_forward = int(body.get("days_forward", 1))
+        extra_ids = body.get("extra_ids") or []
+        if isinstance(extra_ids, str):
+            extra_ids = [x.strip() for x in extra_ids.split(",") if x.strip()]
+        res = await hub.run_cdn_hunt(days_back=days_back, days_forward=days_forward, extra_ids=extra_ids)
+        return web.json_response(res)
+
+    async def api_full_scan(request: web.Request) -> web.Response:
+        loc = await hub.run_local_sync()
+        tel = await hub.run_telemetry_poll()
+        cdn = await hub.run_cdn_hunt()
+        return web.json_response({"local": loc, "telemetry": tel, "cdn": cdn})
+
+    # ---------------- Pre-Release Leak Radar ----------------
+    async def api_prerelease(request: web.Request) -> web.Response:
+        buckets = db.list_cdn_buckets()
+        sprite_diffs = db.list_sprite_diffs(limit=300)
+        gd_diffs = db.list_gamedata_diffs(limit=100)
+        null_items = db.query_items(filter_mode="null", limit=200)["items"]
+        cdn_assets = db.list_cdn_assets(only_200=True)
+        return web.json_response({
+            "buckets": buckets,
+            "sprite_diffs": sprite_diffs,
+            "gamedata_diffs": gd_diffs,
+            "null_placeholders": null_items,
+            "cdn_assets": cdn_assets[:200],
+        })
+
+    # ---------------- Items Explorer & Icon Streaming ----------------
+    async def api_items(request: web.Request) -> web.Response:
+        q = request.query.get("q", "").strip()
+        filter_mode = request.query.get("filter", "all")
+        texture = request.query.get("texture", "").strip()
+        hide_seeds = request.query.get("hide_seeds", "0") in ("1", "true", "yes")
+        limit = min(int(request.query.get("limit", "60")), 200)
+        offset = max(int(request.query.get("offset", "0")), 0)
+        res = db.query_items(
+            q=q, filter_mode=filter_mode, texture=texture, limit=limit, offset=offset, hide_seeds=hide_seeds
+        )
+        res["stats"] = db.get_items_stats()
+        return web.json_response(res)
+
+    async def api_item_detail(request: web.Request) -> web.Response:
+        iid = int(request.match_info["id"])
+        item = db.get_item(iid)
+        if not item:
+            raise web.HTTPNotFound(text="Item not found")
+        # Resolve recipe ingredients & linked ItemRenderer XML if present
+        recipe_items = []
+        for rid in (item.get("recipe_0", 0), item.get("recipe_1", 0)):
+            if rid:
+                ri = db.get_item(rid)
+                if ri:
+                    recipe_items.append({"id": ri["id"], "name": ri["name"], "rarity": ri["rarity"]})
+        renderer_info = None
+        rfile = item.get("renderer_file", "")
+        if rfile:
+            for r in hub.local.gamedata_snapshot.get("renderers", {}).get("ItemRenderers", []):
+                if r["filename"].lower() == Path(rfile).name.lower():
+                    renderer_info = r
+                    break
+        return web.json_response({
+            "item": item,
+            "recipe_items": recipe_items,
+            "renderer_info": renderer_info,
+        })
+
+    async def api_item_icon(request: web.Request) -> web.Response:
+        iid = int(request.match_info["id"])
+        scale = min(max(int(request.query.get("scale", "3")), 1), 8)
+        item = db.get_item(iid)
+        if not item or not item.get("texture"):
+            raise web.HTTPNotFound(text="No texture for item")
+        tex_name = Path(item["texture"]).name
+        tx, ty = int(item["texture_x"]), int(item["texture_y"])
+        sheet_path = hub.local.resolve_sheet_path(tex_name)
+        if not sheet_path:
+            raise web.HTTPNotFound(text=f"Texture sheet not found: {tex_name}")
+
+        def render() -> bytes:
+            sheet_img = _load_decoded_sheet(sheet_path)
+            cs = guess_cell_size(tex_name, sheet_img.width, sheet_img.height)
+            crop = crop_sprite_cell(sheet_img, tx, ty, cell_size=cs, scale=scale)
+            return image_to_png_bytes(crop)
+
+        png = await asyncio.to_thread(render)
+        return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+
+    async def api_item_diffs(request: web.Request) -> web.Response:
+        limit = min(int(request.query.get("limit", "150")), 500)
+        return web.json_response({
+            "diffs": db.list_item_diffs(limit=limit),
+            "snapshots": db.list_snapshots(kind="items_dat", limit=20),
+        })
+
+    # ---------------- Sprite Sheets & Unmapped Radar ----------------
+    async def api_sprite_sheets(request: web.Request) -> web.Response:
+        return web.json_response({"sheets": hub.local.list_available_sheets()})
+
+    async def api_sprite_sheet_png(request: web.Request) -> web.Response:
+        name = Path(request.match_info["name"]).name
+        if not name.endswith(".rttex"):
+            name = name + ".rttex"
+        prefer_cdn = request.query.get("source", "cdn") != "local"
+        sheet_path = hub.local.resolve_sheet_path(name, prefer_cdn=prefer_cdn)
+        if not sheet_path:
+            raise web.HTTPNotFound(text=f"Sheet not found: {name}")
+
+        def render() -> bytes:
+            img = _load_decoded_sheet(sheet_path)
+            return image_to_png_bytes(img)
+
+        png = await asyncio.to_thread(render)
+        return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "public, max-age=300"})
+
+    async def api_sprite_cell_png(request: web.Request) -> web.Response:
+        name = Path(request.match_info["name"]).name
+        if not name.endswith(".rttex"):
+            name = name + ".rttex"
+        tx = int(request.match_info["tx"])
+        ty = int(request.match_info["ty"])
+        scale = min(max(int(request.query.get("scale", "4")), 1), 8)
+        prefer_cdn = request.query.get("source", "cdn") != "local"
+        sheet_path = hub.local.resolve_sheet_path(name, prefer_cdn=prefer_cdn)
+        if not sheet_path:
+            raise web.HTTPNotFound(text=f"Sheet not found: {name}")
+
+        def render() -> bytes:
+            img = _load_decoded_sheet(sheet_path)
+            cs = guess_cell_size(name, img.width, img.height)
+            crop = crop_sprite_cell(img, tx, ty, cell_size=cs, scale=scale)
+            return image_to_png_bytes(crop)
+
+        png = await asyncio.to_thread(render)
+        return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "public, max-age=300"})
+
+    async def api_sprite_sheet_audit(request: web.Request) -> web.Response:
+        name = Path(request.match_info["name"]).name
+        if not name.endswith(".rttex"):
+            name = name + ".rttex"
+        prefer_cdn = request.query.get("source", "cdn") != "local"
+        sheet_path = hub.local.resolve_sheet_path(name, prefer_cdn=prefer_cdn)
+        if not sheet_path:
+            raise web.HTTPNotFound(text=f"Sheet not found: {name}")
+        if not hub.local.items_bundle:
+            raise web.HTTPBadRequest(text="items.dat not indexed yet")
+
+        rep = await asyncio.to_thread(
+            scan_unmapped_sprites,
+            name,
+            sheet_path.read_bytes(),
+            hub.local.items_bundle,
+            cfg.renders_dir,
+            None,
+            12,
+            False,
+        )
+        rep["source_path"] = str(sheet_path)
+        return web.json_response(rep)
+
+    async def api_sprite_diffs(request: web.Request) -> web.Response:
+        cls = request.query.get("classification") or None
+        sheet = request.query.get("sheet") or None
+        return web.json_response({"diffs": db.list_sprite_diffs(classification=cls, sheet_name=sheet, limit=300)})
+
+    # ---------------- GameData & Features / Code ----------------
+    async def api_gamedata(request: web.Request) -> web.Response:
+        gd = hub.local.gamedata_snapshot
+        tribute = db.get_latest_tribute()
+        return web.json_response({
+            "counts": gd.get("counts", {}),
+            "configs": gd.get("configs", {}),
+            "renderers": gd.get("renderers", {}),
+            "buffs": gd.get("buffs", []),
+            "battle_pets": gd.get("battle_pets", []),
+            "localization": gd.get("localization", {}),
+            "chat_filter": gd.get("chat_filter", {}),
+            "ui_screens": gd.get("ui_screens", []),
+            "iap_packs": gd.get("iap_packs", []),
+            "currencies": gd.get("currencies"),
+            "tribute": tribute,
+            "diffs": db.list_gamedata_diffs(limit=100),
+        })
+
+    async def api_features(request: web.Request) -> web.Response:
+        gd = hub.local.gamedata_snapshot
+        configs = gd.get("configs", {})
+        ui_screens = gd.get("ui_screens", [])
+        # Aggregate unique C++ RmlUi data-models across all screens
+        model_map: dict[str, dict[str, Any]] = {}
+        for sc in ui_screens:
+            for m in sc.get("data_models", []):
+                entry = model_map.setdefault(
+                    m, {"model": m, "screens": [], "events": set(), "bindings": set(), "loc_keys": set()}
+                )
+                entry["screens"].append(sc["path"])
+                entry["events"].update(sc.get("event_handlers", []))
+                entry["bindings"].update(sc.get("bindings", []))
+                entry["loc_keys"].update(sc.get("localization_keys", []))
+
+        models_list = [
+            {
+                "model": v["model"],
+                "screens": sorted(set(v["screens"])),
+                "events": sorted(v["events"]),
+                "bindings": sorted(v["bindings"])[:40],
+                "loc_keys": sorted(v["loc_keys"]),
+            }
+            for v in sorted(model_map.values(), key=lambda x: x["model"])
+        ]
+
+        return web.json_response({
+            "configs": configs,
+            "ui_screens": ui_screens,
+            "cpp_models": models_list,
+            "binary_reports": db.list_binary_reports(limit=15),
+            "gamedata_diffs": db.list_gamedata_diffs(limit=60),
+        })
+
+    # ---------------- Telemetry ----------------
+    async def api_telemetry(request: web.Request) -> web.Response:
+        return web.json_response({
+            "latest": db.get_latest_telemetry(),
+            "history": db.list_telemetry_history(limit=150),
+        })
+
+    # ---------------- Diff Studio (Upload & Compare Anything!) ----------------
+    async def api_diff_items_upload(request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        files: dict[str, bytes] = {}
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name in ("old", "new"):
+                files[part.name] = await part.read(decode=False)
+        if "old" not in files or "new" not in files:
+            raise web.HTTPBadRequest(text="Provide both 'old' and 'new' items.dat multipart fields")
+        old_b = await asyncio.to_thread(parse_items_dat_bytes, files["old"])
+        new_b = await asyncio.to_thread(parse_items_dat_bytes, files["new"])
+        diff = await asyncio.to_thread(diff_items_dat, old_b, new_b)
+        return web.json_response(diff)
+
+    async def api_diff_rttex_upload(request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        files: dict[str, bytes] = {}
+        sheet_name = "uploaded_sheet.rttex"
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name in ("old", "new"):
+                files[part.name] = await part.read(decode=False)
+                if part.name == "new" and part.filename:
+                    sheet_name = part.filename
+            elif part.name == "sheet_name":
+                sheet_name = (await part.text()).strip() or sheet_name
+        if "old" not in files or "new" not in files:
+            raise web.HTTPBadRequest(text="Provide both 'old' and 'new' .rttex multipart fields")
+        diff = await asyncio.to_thread(
+            diff_rttex_sheets,
+            sheet_name,
+            files["old"],
+            files["new"],
+            cfg.renders_dir,
+            hub.local.items_bundle,
+            None,
+            4,
+            True,
+        )
+        return web.json_response(diff)
+
+    async def api_diff_binary_upload(request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        files: dict[str, tuple[str, bytes]] = {}
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name in ("old", "new"):
+                files[part.name] = (part.filename or f"{part.name}.bin", await part.read(decode=False))
+        if "old" not in files or "new" not in files:
+            raise web.HTTPBadRequest(text="Provide both 'old' and 'new' binary/APK multipart fields")
+        old_rep = await asyncio.to_thread(analyze_binary_bytes, files["old"][1], files["old"][0])
+        new_rep = await asyncio.to_thread(analyze_binary_bytes, files["new"][1], files["new"][0])
+        diff = await asyncio.to_thread(diff_binaries, old_rep, new_rep)
+        return web.json_response({"old": old_rep, "new": new_rep, "diff": diff})
+
+    async def api_diff_gamedata_paths(request: web.Request) -> web.Response:
+        body = await request.json()
+        old_p = Path(body.get("old_dir", ""))
+        new_p = Path(body.get("new_dir", ""))
+        if not old_p.is_dir() or not new_p.is_dir():
+            raise web.HTTPBadRequest(text="Both old_dir and new_dir must be existing directories")
+        diff = await asyncio.to_thread(diff_gamedata_dirs, old_p, new_p)
+        return web.json_response(diff)
+
+    # ---------------- Settings, Webhooks & Changelog Export ----------------
+    async def api_get_settings(request: web.Request) -> web.Response:
+        saved = db.get_all_settings()
+        defaults = {
+            "watch_local_enabled": True,
+            "watch_telemetry_enabled": True,
+            "watch_cdn_enabled": True,
+            "local_watch_interval_s": cfg.local_watch_interval_s,
+            "telemetry_interval_s": cfg.telemetry_interval_s,
+            "cdn_hunt_interval_s": cfg.cdn_hunt_interval_s,
+            "discord_webhook_url": "",
+            "generic_webhook_url": "",
+            "webhook_severities": ["LEAK", "CRITICAL", "FEATURE", "UPDATE"],
+            "custom_cdn_buckets": [],
+        }
+        defaults.update(saved)
+        return web.json_response({"settings": defaults, "scan_status": hub.scan_status})
+
+    async def api_set_settings(request: web.Request) -> web.Response:
+        body = await request.json()
+        for k, v in body.items():
+            db.set_setting(k, v)
+        return await api_get_settings(request)
+
+    async def api_test_webhook(request: web.Request) -> web.Response:
+        body = await request.json()
+        url = body.get("discord_webhook_url") or db.get_setting("discord_webhook_url", "")
+        test_evt = {
+            "severity": "LEAK",
+            "category": "TEST",
+            "title": "GTDumper Radar Connected!",
+            "summary": "Live pre-release item alerts, Akamai CDN discoveries & feature diffs will arrive here.",
+            "payload": {"status": "online", "items_indexed": db.get_items_stats()["total"]},
+        }
+        ok, msg = await send_discord_webhook(url, test_evt)
+        return web.json_response({"ok": ok, "message": msg})
+
+    async def api_export_changelog(request: web.Request) -> web.Response:
+        tel = db.get_latest_telemetry() or {}
+        ios_v = tel.get("stores", {}).get("ios", {}).get("version", "?")
+        win_b = tel.get("stores", {}).get("windows", {}).get("cdn_bucket", "?")
+        buckets = db.list_cdn_buckets()
+        unrel = db.list_sprite_diffs(classification="UNRELEASED_PRE_RELEASE", limit=100)
+        gd_diffs = db.list_gamedata_diffs(limit=50)
+        item_diffs = db.list_item_diffs(limit=50)
+
+        lines = [
+            f"# GTDumper Intelligence Report ({datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')})",
+            "",
+            f"- **iOS App Store Version:** `v{ios_v}`",
+            f"- **Live Windows CDN Bucket:** `{win_b}`",
+            f"- **Discovered CDN Buckets:** `{len(buckets)}` ({', '.join(b['bucket_id'] for b in buckets)})",
+            f"- **Indexed `items.dat`:** `{db.get_items_stats()['total']:,}` items (`{db.get_items_stats()['null_placeholders']}` reserved `null_item` slots)",
+            "",
+            f"## Unreleased Pre-Release Sprites Detected ({len(unrel)})",
+        ]
+        for u in unrel[:60]:
+            lines.append(
+                f"- `{u['sheet_name']}` cell `({u['tx']}, {u['ty']})` — {u['new_pixels']} px artwork (bucket `{u['bucket_id']}`)"
+            )
+        lines.append("")
+        lines.append(f"## GameData & Feature Changes ({len(gd_diffs)})")
+        for g in gd_diffs[:40]:
+            lines.append(f"- **[{g['category']}]** `{g['asset_path']}` — {g['summary']}")
+        lines.append("")
+        lines.append(f"## Item Database Mutations ({len(item_diffs)})")
+        for it in item_diffs[:40]:
+            lines.append(f"- **[{it['change_type']}]** `#{it['item_id']}` **{it['item_name']}**")
+
+        return web.Response(text="\n".join(lines), content_type="text/markdown")
+
+    # Register all routes
+    app.router.add_get("/api/overview", api_overview)
+    app.router.add_get("/api/events", api_events)
+    app.router.add_get("/ws/events", ws_events)
+
+    app.router.add_post("/api/actions/sync-local", api_sync_local)
+    app.router.add_post("/api/actions/poll-telemetry", api_poll_telemetry)
+    app.router.add_post("/api/actions/hunt-cdn", api_hunt_cdn)
+    app.router.add_post("/api/actions/full-scan", api_full_scan)
+
+    app.router.add_get("/api/prerelease", api_prerelease)
+    app.router.add_get("/api/items", api_items)
+    app.router.add_get("/api/items/{id:\\d+}", api_item_detail)
+    app.router.add_get("/api/items/{id:\\d+}/icon.png", api_item_icon)
+    app.router.add_get("/api/item-diffs", api_item_diffs)
+
+    app.router.add_get("/api/sprites/sheets", api_sprite_sheets)
+    app.router.add_get("/api/sprites/sheet/{name}.png", api_sprite_sheet_png)
+    app.router.add_get("/api/sprites/sheet/{name}/audit", api_sprite_sheet_audit)
+    app.router.add_get("/api/sprites/cell/{name}/{tx:\\d+}/{ty:\\d+}.png", api_sprite_cell_png)
+    app.router.add_get("/api/sprites/diffs", api_sprite_diffs)
+
+    app.router.add_get("/api/gamedata", api_gamedata)
+    app.router.add_get("/api/features", api_features)
+    app.router.add_get("/api/telemetry", api_telemetry)
+
+    app.router.add_post("/api/diff/items", api_diff_items_upload)
+    app.router.add_post("/api/diff/rttex", api_diff_rttex_upload)
+    app.router.add_post("/api/diff/binary", api_diff_binary_upload)
+    app.router.add_post("/api/diff/gamedata-paths", api_diff_gamedata_paths)
+
+    app.router.add_get("/api/settings", api_get_settings)
+    app.router.add_post("/api/settings", api_set_settings)
+    app.router.add_post("/api/webhooks/test", api_test_webhook)
+    app.router.add_get("/api/export/changelog", api_export_changelog)
+
+    # Serve rendered PNGs (diffs, heatmaps, side-by-sides)
+    cfg.ensure_dirs()
+    app.router.add_static("/renders", path=str(cfg.renders_dir), name="renders")

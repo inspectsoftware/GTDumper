@@ -1,0 +1,8 @@
+.env
+data/
+desktop/
+frontend/node_modules/
+frontend/dist/
+.prototypes/
+GTDumper.exe
+**/__pycache__/
