@@ -12,6 +12,5 @@ RUN pip install --no-cache-dir -r backend/requirements.txt
 COPY backend/ backend/
 COPY --from=ui /ui/dist frontend/dist
 ENV PYTHONPATH=/app/backend PYTHONUNBUFFERED=1
-VOLUME /app/data
 EXPOSE 8787
-CMD ["python", "-m", "gtdumper", "serve", "--host", "0.0.0.0", "--port", "8787"]
+CMD ["sh", "-c", "python -m gtdumper serve --host 0.0.0.0 --port ${PORT:-8787}"]
