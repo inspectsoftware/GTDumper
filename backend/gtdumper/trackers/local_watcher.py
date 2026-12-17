@@ -107,83 +107,100 @@ class LocalGrowtopiaEngine:
 
         return sorted(sheets.values(), key=lambda x: (not x["has_cdn_update"], x["name"].lower()))
 
+    def ingest_items_dat(self, items_path: Path, source: str = "local_cache") -> list[dict[str, Any]]:
+        alerts: list[dict[str, Any]] = []
+        sha = sha256_file(items_path)
+        prev_snap = self.db.get_latest_snapshot("items_dat")
+        if self.items_bundle is None or sha != self._last_items_sha:
+            bundle = parse_items_dat(items_path)
+            prev_bundle: ItemsDatBundle | None = None
+            if prev_snap and prev_snap["sha256"] != sha and prev_snap.get("file_path"):
+                pp = Path(prev_snap["file_path"])
+                if pp.exists():
+                    try:
+                        prev_bundle = parse_items_dat(pp)
+                    except Exception:
+                        prev_bundle = None
+
+            # Archive copy of this items.dat version
+            archive_name = f"items_v{bundle.version}_{bundle.item_count}_{sha[:10]}.dat"
+            archive_path = self.config.snapshots_dir / "items" / archive_name
+            if not archive_path.exists():
+                shutil.copy2(items_path, archive_path)
+
+            if not prev_snap or prev_snap["sha256"] != sha:
+                snap_id = self.db.record_snapshot(
+                    kind="items_dat",
+                    label=f"items.dat v{bundle.version} ({bundle.item_count} items)",
+                    source=source,
+                    sha256=sha,
+                    item_count=bundle.item_count,
+                    version=bundle.version,
+                    file_path=str(archive_path),
+                    meta={
+                        "proton_hash": bundle.proton_hash,
+                        "file_size": bundle.file_size,
+                        "null_placeholders": len(bundle.null_placeholders()),
+                    },
+                )
+                self.db.upsert_items_bundle(bundle)
+
+                if prev_bundle is not None:
+                    diff_rep = diff_items_dat(prev_bundle, bundle)
+                    self.db.record_item_diffs(prev_snap["id"] if prev_snap else None, snap_id, diff_rep)
+                    s = diff_rep["summary"]
+                    sev = "LEAK" if (s["added"] > 0 or s["un_nulled"] > 0) else "UPDATE"
+                    alerts.append({
+                        "severity": sev,
+                        "category": "ITEMS_DAT",
+                        "title": f"items.dat Updated -> v{bundle.version} ({bundle.item_count} items)",
+                        "summary": (
+                            f"+{s['added']} added, {s['un_nulled']} un-nulled placeholders, "
+                            f"{s['renamed']} renamed, {s['modified']} modified!"
+                        ),
+                        "payload": s,
+                    })
+                else:
+                    alerts.append({
+                        "severity": "INFO",
+                        "category": "ITEMS_DAT",
+                        "title": f"Indexed Baseline items.dat v{bundle.version}",
+                        "summary": (
+                            f"Decoded all {bundle.item_count:,} items (0 leftover bytes), "
+                            f"{len(bundle.null_placeholders())} reserved null_item slots ready."
+                        ),
+                        "payload": {"version": bundle.version, "count": bundle.item_count},
+                    })
+            elif self.db.get_items_stats()["total"] == 0:
+                self.db.upsert_items_bundle(bundle)
+
+            self.items_bundle = bundle
+            self._last_items_sha = sha
+        return alerts
+
+    def restore_items_bundle(self) -> None:
+        if self.items_bundle is not None:
+            return
+        snap = self.db.get_latest_snapshot("items_dat")
+        path = Path(snap["file_path"]) if snap and snap.get("file_path") else None
+        if not path or not path.exists():
+            return
+        self.items_bundle = parse_items_dat(path)
+        self._last_items_sha = snap["sha256"]
+        if self.db.get_items_stats()["total"] == 0:
+            self.db.upsert_items_bundle(self.items_bundle)
+
     def sync_local(self) -> dict[str, Any]:
         """Ingest or refresh local Growtopia installation; returns list of generated alerts."""
         alerts: list[dict[str, Any]] = []
         gt = self.config.gt_dir
         if not gt or not gt.exists():
+            self.restore_items_bundle()
             return {"ok": False, "error": "Growtopia installation directory not found", "alerts": alerts}
 
-        # 1. items.dat
         items_path = gt / "cache" / "items.dat"
         if items_path.exists():
-            sha = sha256_file(items_path)
-            prev_snap = self.db.get_latest_snapshot("items_dat")
-            if self.items_bundle is None or sha != self._last_items_sha:
-                bundle = parse_items_dat(items_path)
-                prev_bundle: ItemsDatBundle | None = None
-                if prev_snap and prev_snap["sha256"] != sha and prev_snap.get("file_path"):
-                    pp = Path(prev_snap["file_path"])
-                    if pp.exists():
-                        try:
-                            prev_bundle = parse_items_dat(pp)
-                        except Exception:
-                            prev_bundle = None
-
-                # Archive copy of this items.dat version
-                archive_name = f"items_v{bundle.version}_{bundle.item_count}_{sha[:10]}.dat"
-                archive_path = self.config.snapshots_dir / "items" / archive_name
-                if not archive_path.exists():
-                    shutil.copy2(items_path, archive_path)
-
-                if not prev_snap or prev_snap["sha256"] != sha:
-                    snap_id = self.db.record_snapshot(
-                        kind="items_dat",
-                        label=f"items.dat v{bundle.version} ({bundle.item_count} items)",
-                        source="local_cache",
-                        sha256=sha,
-                        item_count=bundle.item_count,
-                        version=bundle.version,
-                        file_path=str(archive_path),
-                        meta={
-                            "proton_hash": bundle.proton_hash,
-                            "file_size": bundle.file_size,
-                            "null_placeholders": len(bundle.null_placeholders()),
-                        },
-                    )
-                    self.db.upsert_items_bundle(bundle)
-
-                    if prev_bundle is not None:
-                        diff_rep = diff_items_dat(prev_bundle, bundle)
-                        self.db.record_item_diffs(prev_snap["id"] if prev_snap else None, snap_id, diff_rep)
-                        s = diff_rep["summary"]
-                        sev = "LEAK" if (s["added"] > 0 or s["un_nulled"] > 0) else "UPDATE"
-                        alerts.append({
-                            "severity": sev,
-                            "category": "ITEMS_DAT",
-                            "title": f"items.dat Updated -> v{bundle.version} ({bundle.item_count} items)",
-                            "summary": (
-                                f"+{s['added']} added, {s['un_nulled']} un-nulled placeholders, "
-                                f"{s['renamed']} renamed, {s['modified']} modified!"
-                            ),
-                            "payload": s,
-                        })
-                    else:
-                        alerts.append({
-                            "severity": "INFO",
-                            "category": "ITEMS_DAT",
-                            "title": f"Indexed Baseline items.dat v{bundle.version}",
-                            "summary": (
-                                f"Decoded all {bundle.item_count:,} items (0 leftover bytes), "
-                                f"{len(bundle.null_placeholders())} reserved null_item slots ready."
-                            ),
-                            "payload": {"version": bundle.version, "count": bundle.item_count},
-                        })
-                elif self.db.get_items_stats()["total"] == 0:
-                    self.db.upsert_items_bundle(bundle)
-
-                self.items_bundle = bundle
-                self._last_items_sha = sha
+            alerts.extend(self.ingest_items_dat(items_path))
 
         # 2. player_tribute.dat
         trib_path = gt / "cache" / "player_tribute.dat"

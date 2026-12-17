@@ -10,7 +10,7 @@ from typing import Any
 
 from aiohttp import web
 
-from ..alerts.discord_feed import DiscordFeed
+from ..alerts.discord_bot import DiscordBot
 from ..alerts.webhooks import send_discord_webhook, send_generic_webhook
 from ..config import Config
 from ..db import Database
@@ -92,6 +92,15 @@ class IntelligenceHub:
             return res
         finally:
             self.scan_status["local_sync_running"] = False
+
+    async def ingest_items_upload(self, data: bytes) -> list[dict[str, Any]]:
+        path = self.config.snapshots_dir / "uploads" / "items_upload.dat"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        alerts = await asyncio.to_thread(self.local.ingest_items_dat, path, "discord_upload")
+        for a in alerts:
+            await self.emit_event(a["severity"], a["category"], a["title"], a["summary"], a.get("payload"))
+        return alerts
 
     async def run_telemetry_poll(self) -> dict[str, Any]:
         if self.scan_status["telemetry_running"]:
@@ -269,7 +278,7 @@ class IntelligenceHub:
             asyncio.create_task(loop_cdn()),
         ]
         if self.config.discord_bot_token and self.config.discord_category_id:
-            self._tasks.append(asyncio.create_task(DiscordFeed(self.config, self.db).run()))
+            self._tasks.append(asyncio.create_task(DiscordBot(self).run()))
 
     async def stop_background_monitors(self) -> None:
         self._running = False

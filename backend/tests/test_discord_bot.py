@@ -1,4 +1,4 @@
-from gtdumper.alerts.discord_feed import CODE, INFO, LEAKS, chunk_lines, code_block, event_channel
+from gtdumper.alerts.discord_bot import CODE, INFO, LEAKS, chunk_lines, code_block, event_channel
 
 
 def ev(severity, category, title="t"):
