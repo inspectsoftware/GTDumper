@@ -300,6 +300,9 @@ async def scan_bucket_assets_and_diff(
     bucket_cache_dir = config.snapshots_dir / "cdn" / bucket_id
     bucket_cache_dir.mkdir(parents=True, exist_ok=True)
 
+    known_paths = db.known_asset_paths()
+    has_reference = bool(config.gt_dir) or bool(known_paths)
+
     async with aiohttp.ClientSession(timeout=timeout) as session:
         head_results = await asyncio.gather(
             *[_head_asset(session, sem, bucket_id, p, config.user_agent) for p in all_paths]
@@ -325,8 +328,7 @@ async def scan_bucket_assets_and_diff(
             need_dl = False
 
             if local_base is None:
-                # BRAND NEW FILE ON CDN NOT PRESENT LOCALLY! (e.g., N+1 sprite sheet!)
-                if apath.endswith(".rttex"):
+                if apath.endswith(".rttex") and has_reference and apath not in known_paths:
                     new_n_plus_1_sheets.append(res)
                 if not cached_file.exists() or mut["changed"]:
                     need_dl = True

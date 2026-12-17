@@ -628,6 +628,10 @@ class Database:
             self._conn.commit()
         return {"is_new": prev_d is None, "changed": changed, "previous": prev_d}
 
+    def known_asset_paths(self) -> set[str]:
+        with self._lock:
+            return {r[0] for r in self._conn.execute("SELECT DISTINCT asset_path FROM cdn_assets")}
+
     def list_cdn_assets(self, bucket_id: str | None = None, only_200: bool = True) -> list[dict[str, Any]]:
         q = "SELECT * FROM cdn_assets WHERE 1=1"
         params: list[Any] = []
