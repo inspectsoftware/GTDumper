@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import time
 from datetime import datetime, timezone
@@ -39,6 +40,17 @@ def _load_decoded_sheet(path: Path) -> Image.Image:
 def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
     cfg = hub.config
     db = hub.db
+
+    async def api_ingest_items_dat(request: web.Request) -> web.Response:
+        expected = f"Bearer {cfg.ingest_key}".encode()
+        if not cfg.ingest_key or not hmac.compare_digest(request.headers.get("Authorization", "").encode(), expected):
+            raise web.HTTPForbidden()
+        data = await request.read()
+        try:
+            alerts = await hub.ingest_items_upload(data)
+        except Exception as e:
+            raise web.HTTPBadRequest(text=f"not a valid items.dat: {e}")
+        return web.json_response({"ok": True, "alerts": [a["title"] for a in alerts]})
 
     # ---------------- Overview ----------------
     async def api_overview(request: web.Request) -> web.Response:
@@ -507,6 +519,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
     app.router.add_get("/api/features", api_features)
     app.router.add_get("/api/telemetry", api_telemetry)
 
+    app.router.add_post("/api/ingest/items-dat", api_ingest_items_dat)
     app.router.add_post("/api/diff/items", api_diff_items_upload)
     app.router.add_post("/api/diff/rttex", api_diff_rttex_upload)
     app.router.add_post("/api/diff/binary", api_diff_binary_upload)

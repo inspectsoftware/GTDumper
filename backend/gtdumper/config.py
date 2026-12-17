@@ -61,6 +61,8 @@ class Config:
     discord_bot_token: str = field(default_factory=lambda: os.environ.get("DISCORD_BOT_TOKEN", ""))
     discord_category_id: str = field(default_factory=lambda: os.environ.get("DISCORD_CATEGORY_ID", ""))
     discord_poll_interval_s: int = 20
+    ingest_key: str = field(default_factory=lambda: os.environ.get("INGEST_KEY", ""))
+    push_url: str = field(default_factory=lambda: os.environ.get("PUSH_URL", ""))
 
     @property
     def data_dir(self) -> Path:

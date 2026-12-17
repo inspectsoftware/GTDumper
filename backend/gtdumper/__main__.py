@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from .parsers.items_dat import diff_items_dat, parse_items_dat
 from .parsers.rttex import decode_rttex_file
 from .parsers.sprite_diff import diff_rttex_sheets
 from .server.app import create_app
+from .trackers.items_push import push_items_forever
 from .trackers.scheduler import IntelligenceHub
 
 
@@ -80,6 +82,8 @@ def main(argv: list[str] | None = None) -> None:
     p_serve.add_argument("--gt-dir", default="")
     p_serve.add_argument("--no-monitors", action="store_true")
 
+    sub.add_parser("push", help="Watch the local items.dat and push every new version to PUSH_URL")
+
     p_init = sub.add_parser("init", help="Bootstrap DB with local install + live telemetry + CDN pre-release hunt")
     p_init.add_argument("--days-back", type=int, default=2)
     p_init.add_argument("--days-forward", type=int, default=1)
@@ -114,6 +118,14 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.cmd == "serve":
         cmd_serve(args)
+    elif args.cmd == "push":
+        if not (cfg.push_url and cfg.ingest_key and cfg.gt_dir):
+            sys.exit("push needs PUSH_URL and INGEST_KEY in .env and a local Growtopia install")
+        cfg.ensure_dirs()
+        logging.basicConfig(
+            filename=cfg.data_dir / "push.log", level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+        )
+        asyncio.run(push_items_forever(cfg, cfg.gt_dir / "cache" / "items.dat"))
     elif args.cmd == "init":
         asyncio.run(_run_init(cfg, args.days_back, args.days_forward))
     elif args.cmd == "parse-items":
