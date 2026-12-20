@@ -289,11 +289,15 @@ class DiscordBot:
         payload: dict[str, Any],
         files: Files | None = None,
         allow_user_ping: str = "",
+        allow_everyone: bool = False,
     ) -> None:
         if not channel_id:
             return
-        if allow_user_ping:
-            payload["allowed_mentions"] = {"users": [allow_user_ping]}
+        if allow_everyone or allow_user_ping:
+            am: dict[str, Any] = {"parse": ["everyone"] if allow_everyone else []}
+            if allow_user_ping:
+                am["users"] = [allow_user_ping]
+            payload["allowed_mentions"] = am
         else:
             payload.setdefault("allowed_mentions", {"parse": []})
         try:
@@ -320,14 +324,20 @@ class DiscordBot:
 
     def ping_prefix(self, priority: str) -> str:
         uid = self.config.discord_ping_user_id
-        mention = f"<@{uid}> " if uid else ""
-        return f"{mention}**[{priority} PRIORITY]** "
+        mentions = ["@everyone"] + ([f"<@{uid}>"] if uid else [])
+        return f"{' '.join(mentions)} **[{priority} PRIORITY]** "
 
     async def post_priority(self, payload: dict[str, Any], files: Files | None = None) -> None:
         cid = self.priority_channel_id()
         if not cid:
             return
-        await self.post_to_id(cid, payload, files, allow_user_ping=self.config.discord_ping_user_id)
+        await self.post_to_id(
+            cid,
+            payload,
+            files,
+            allow_user_ping=self.config.discord_ping_user_id,
+            allow_everyone=True,
+        )
 
     async def crop_item_icon(self, item: dict[str, Any], scale: int = 4) -> bytes | None:
         tex = item.get("texture") or ""
