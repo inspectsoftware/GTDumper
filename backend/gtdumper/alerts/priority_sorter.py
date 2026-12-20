@@ -21,7 +21,7 @@ from ..db import Database
 OBTAIN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"royal\s+grow\s*pass", re.I), "Royal Grow Pass"),
     (re.compile(r"grow\s*pass", re.I), "Grow Pass"),
-    (re.compile(r"subscriber\s+item|subscription", re.I), "Subscriber Item"),
+    (re.compile(r"subscriber(?:'s)?\s+item|(?:monthly|annual|yearly)\s+subscriber|subscription", re.I), "Subscriber Item"),
     (re.compile(r"item\s+of\s+the\s+month|\biotm\b", re.I), "Item of the Month (IOTM)"),
     (re.compile(r"voucher\s+dayz?", re.I), "Voucher Dayz"),
     (re.compile(r"growtoken|token\s+store", re.I), "Growtoken Store"),
@@ -52,7 +52,14 @@ OBTAIN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"fashion\s+show", re.I), "Fashion Show"),
 ]
 
-RE_TRADE_LOCK = re.compile(r"untradeable\s+until\s+([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})", re.I)
+RE_TRADE_LOCK = re.compile(
+    r"untradeable\s+until\s+(?:(?P<m1>[A-Za-z]+)\s+(?P<d1>\d{1,2})|(?P<d2>\d{1,2})(?:st|nd|rd|th)?\s+(?P<m2>[A-Za-z]+))(?:st|nd|rd|th)?,?\s+(?P<y>\d{4})",
+    re.I,
+)
+RE_EXPLICIT_PRICE = re.compile(
+    r"(\$\s?\d+(?:\.\d{2})?(?:\s*USD)?|\b\d{1,3}(?:,\d{3})+\s*(?:gems?|world\s+locks?|diamond\s+locks?|growtokens?|vouchers?)\b|\b\d+\s*(?:growtokens?|vouchers?|mega\s+vouchers?|diamond\s+locks?|world\s+locks?)\b)",
+    re.I,
+)
 RE_MONTH_YEAR = re.compile(
     r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+(20\d{2})\b",
     re.I,
@@ -99,12 +106,178 @@ def _normalize_item_enum(name: str) -> str:
     return f"ITEM_ID_{slug}"
 
 
+def _parse_trade_lock(text: str) -> tuple[str, int, int] | None:
+    """Return `(MonthName, day, year)` if a refund-fraud trade-lock date is found."""
+    m = RE_TRADE_LOCK.search(text or "")
+    if not m:
+        return None
+    month = (m.group("m1") or m.group("m2") or "").strip()
+    day = int(m.group("d1") or m.group("d2") or 0)
+    year = int(m.group("y") or 0)
+    if month.lower() not in MONTH_NUM or not day or not year:
+        return None
+    return month.capitalize(), day, year
+
+
+def _iap_sku_price(gamedata: dict[str, Any] | None, sku_id: str, fallback: str) -> str:
+    """Look up live USD price for an IAP SKU from `interface/iapFallbacks.json` (numeric `$X.XX`)."""
+    for pack in (gamedata or {}).get("iap_packs") or []:
+        if str(pack.get("id") or "").lower() == sku_id.lower():
+            price = str(pack.get("price") or "").strip()
+            if price:
+                return f"${price}"
+    return fallback
+
+
+def infer_price(
+    item: dict[str, Any],
+    methods: list[str],
+    gamedata: dict[str, Any] | None = None,
+    has_trade_lock: bool = False,
+) -> dict[str, str]:
+    """Estimate or resolve exact store/IAP/currency price from iapFallbacks.json, lore & store rules."""
+    name = item.get("name") or ""
+    info_clean = strip_gt_colors(item.get("info") or "")
+    combined = f"{name}\n{info_clean}"
+    low = combined.lower()
+    methods_set = set(methods)
+    tier = str(item.get("tier") or "")
+
+    # 1. Explicit price written directly in item lore
+    m_exp = RE_EXPLICIT_PRICE.search(info_clean)
+    if m_exp:
+        return {
+            "price": f"{m_exp.group(1).strip()} (from item lore)",
+            "source": "exact_lore",
+        }
+
+    # 2. Exact IAP SKU prices from interface/iapFallbacks.json
+    if "Royal Grow Pass" in methods_set:
+        p = _iap_sku_price(gamedata, "rt_grope_battlepass_bundle01", "$9.99")
+        return {"price": f"{p} USD (Royal Grow Pass IAP)", "source": "exact_iap"}
+
+    if "Subscriber Item" in methods_set:
+        p_mo = _iap_sku_price(gamedata, "rt_grope_subs_bundle01", "$5.99")
+        p_yr = _iap_sku_price(gamedata, "rt_grope_subs_bundle02", "$49.99")
+        if "annual" in low or "yearly" in low:
+            return {"price": f"{p_yr}/yr USD (Annual Subscription IAP)", "source": "exact_iap"}
+        if "monthly" in low:
+            return {"price": f"{p_mo}/mo USD (Monthly Subscription IAP)", "source": "exact_iap"}
+        return {"price": f"{p_mo}/mo or {p_yr}/yr USD (Subscription IAP)", "source": "exact_iap"}
+
+    if re.search(r"event\s*pass", low):
+        p = _iap_sku_price(gamedata, "rt_grope_eventpass_bundle01", "$14.99")
+        return {"price": f"{p} USD (Event Pass IAP)", "source": "exact_iap"}
+
+    if "Grow Pass" in methods_set:
+        p = _iap_sku_price(gamedata, "rt_grope_battlepass_bundle01", "$9.99")
+        return {"price": f"Free track / {p} USD (Royal Grow Pass)", "source": "exact_iap"}
+
+    # 3. Immortal Tier (Tier 6 direct cash IAP collection)
+    if tier == "6":
+        return {
+            "price": "$29.99 – $99.99 USD (Immortal Cash IAP · exact bundle price is server-side)",
+            "source": "estimated_iap",
+        }
+
+    # 4. Fixed / standard in-game store currencies
+    if "Item of the Month (IOTM)" in methods_set:
+        return {"price": "200,000 Gems (In-Game Store IOTM)", "source": "standard_store"}
+
+    if "Growtoken Store" in methods_set:
+        return {"price": "50 – 100 Growtokens (Growtoken Store)", "source": "standard_store"}
+
+    if "Voucher Dayz" in methods_set:
+        return {"price": "Mega / Event Vouchers (Voucher Dayz · count is server-side)", "source": "standard_store"}
+
+    if "Night Market" in methods_set:
+        return {"price": "Gems / Vouchers (Night Market · rotating server-side price)", "source": "server_side"}
+
+    if "Locke the Traveling Salesman" in methods_set:
+        return {"price": "World Locks / Diamond Locks (Locke's Store · server-side)", "source": "server_side"}
+
+    # 5. Refund-fraud trade-locked Paid Store / IAP Bundles (SKU range from iapFallbacks.json)
+    if has_trade_lock or "Paid Store / Pass / IAP Bundle" in methods_set:
+        is_wing = "wing" in name.lower()
+        is_cape = "cape" in name.lower() or "cloak" in name.lower()
+        is_holiday = any(
+            k in low for k in ("winterfest", "christmas", "halloween", "valentine", "summerfest", "holiday")
+        ) or ("HOLIDAY" in set(item.get("flag_names") or []))
+        if is_wing:
+            p_w = _iap_sku_price(gamedata, "rt_grope_wing_bundle02", "$9.99")
+            p_hi = _iap_sku_price(gamedata, "rt_grope_event_bundle01", "$29.99")
+            return {
+                "price": f"~{p_w} – {p_hi} USD (Wing/Cosmetic IAP · exact price server-side)",
+                "source": "estimated_iap",
+            }
+        if is_cape:
+            p_c = _iap_sku_price(gamedata, "rt_grope_cape_bundle01", "$9.99")
+            p_hi = _iap_sku_price(gamedata, "rt_grope_event_bundle01", "$29.99")
+            return {
+                "price": f"~{p_c} – {p_hi} USD (Cape/Cosmetic IAP · exact price server-side)",
+                "source": "estimated_iap",
+            }
+        if is_holiday:
+            p_hol = _iap_sku_price(gamedata, "rt_grope_gem_xmas17_bundle", "$14.99")
+            p_hi = _iap_sku_price(gamedata, "rt_grope_event_bundle01", "$29.99")
+            return {
+                "price": f"~{p_hol} – {p_hi} USD (Event/Holiday IAP Pack · exact price server-side)",
+                "source": "estimated_iap",
+            }
+        p_lo = _iap_sku_price(gamedata, "rt_grope_cosmetic_bundle01", "$9.99")
+        p_hi = _iap_sku_price(gamedata, "rt_grope_generic_bundle16", "$49.99")
+        return {
+            "price": f"~{p_lo} – {p_hi} USD (Paid IAP Bundle · exact price server-side)",
+            "source": "estimated_iap",
+        }
+
+    # 6. Generic In-Game Store / Pack
+    if "In-Game Store / Pack" in methods_set:
+        return {
+            "price": "Gems / IAP (In-Game Store · exact price server-side)",
+            "source": "server_side",
+        }
+
+    # 7. Spliceable or free in-game gameplay/event reward
+    if int(item.get("recipe_0") or 0) and int(item.get("recipe_1") or 0):
+        return {"price": "Free (Spliceable)", "source": "free_gameplay"}
+
+    gameplay_keywords = (
+        "Dungeon Leaderboard",
+        "Winterfest Event",
+        "HarvestFest Event",
+        "Halloween Event",
+        "SummerFest Event",
+        "Seasonal Holiday Event",
+        "Quest / Event Calendar",
+        "Surgery",
+        "Fishing",
+        "Geiger Counter",
+        "Bountiful / Farming",
+        "Startopia",
+        "Carnival",
+        "Guild Clash",
+        "Fashion Show",
+        "Anniversary",
+        "PAW",
+        "Valentine",
+        "St. Patrick",
+        "Lunar New Year",
+        "Cinco de Mayo",
+        "Pineapple",
+    )
+    if any(any(k in m for k in gameplay_keywords) for m in methods):
+        return {"price": "Free (In-Game Event / Gameplay Reward)", "source": "free_gameplay"}
+
+    return {"price": "Not listed in client files (server-side / trade market)", "source": "unknown"}
+
+
 def infer_how_to_obtain(
     item: dict[str, Any],
     db: Database,
     gamedata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Deduce how to obtain an item from splice recipes, lore, Dungeon YAML, flags, tier & Localization."""
+    """Deduce how to obtain an item and its store/IAP price from recipes, lore, YAML, iapFallbacks & flags."""
     methods: list[str] = []
     notes: list[str] = []
 
@@ -123,10 +296,10 @@ def infer_how_to_obtain(
     combined = f"{name}\n{info_clean}"
 
     # 2. Trade-lock / refund-fraud notice (strong signal of IAP / Store / Pass item!)
-    tl = RE_TRADE_LOCK.search(info_clean)
+    tl = _parse_trade_lock(info_clean)
     if tl:
         methods.append("Paid Store / Pass / IAP Bundle")
-        notes.append(f"Untradeable until {tl.group(1)} {tl.group(2)}, {tl.group(3)}")
+        notes.append(f"Untradeable until {tl[0]} {tl[1]}, {tl[2]}")
 
     # 3. Pattern scan over item name + description
     for pat, label in OBTAIN_PATTERNS:
@@ -179,10 +352,14 @@ def infer_how_to_obtain(
         else:
             methods.append("Unknown yet (not spliceable in items.dat)")
 
+    price_info = infer_price(item, methods, gamedata, has_trade_lock=bool(tl))
+
     return {
         "methods": methods[:4],
         "notes": notes[:3],
         "summary": " · ".join(methods[:3]),
+        "price": price_info["price"],
+        "price_source": price_info["source"],
     }
 
 
@@ -217,12 +394,12 @@ def infer_release_status(
     flags = set(item.get("flag_names") or [])
 
     # 1. Trade-lock date math (Ubisoft uses ~120-day / 4-month refund-fraud trade-locks)
-    tl = RE_TRADE_LOCK.search(info_clean)
+    tl = _parse_trade_lock(info_clean)
     if tl:
-        m_num = MONTH_NUM.get(tl.group(1).lower())
+        m_num = MONTH_NUM.get(tl[0].lower())
         if m_num:
             try:
-                lock_dt = date(int(tl.group(3)), m_num, int(tl.group(2)))
+                lock_dt = date(tl[2], m_num, tl[1])
                 est_rel = lock_dt - timedelta(days=TRADE_LOCK_DAYS)
                 if est_rel > ref_today + timedelta(days=3):
                     return {
@@ -449,7 +626,11 @@ def sort_item_release_batch(
         if scored["priority"] not in ("P0", "P1"):
             continue
 
-        obtain = infer_how_to_obtain(item, db, gamedata) if item else {"methods": [], "notes": [], "summary": "Unknown"}
+        obtain = (
+            infer_how_to_obtain(item, db, gamedata)
+            if item
+            else {"methods": [], "notes": [], "summary": "Unknown", "price": "Unknown", "price_source": "unknown"}
+        )
         release_status = infer_release_status(
             item,
             was_previously_leaked=was_leaked,

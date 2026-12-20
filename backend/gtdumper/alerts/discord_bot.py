@@ -663,10 +663,13 @@ class DiscordBot:
             rel_st = entry.get("release_status") or infer_release_status(entry.get("item"), entry["was_previously_leaked"])
             reasons = ", ".join(entry["reasons"][:3])
             obtain_str = entry["obtain"]["summary"]
+            price_str = entry["obtain"].get("price") or ""
+            price_line = f"  ↳ Price: {price_str}\n" if price_str else ""
             lines.append(
                 f"**#{entry['item_id']} {entry['name']}** `[{entry['priority']} · {rel_st['label']}]`\n"
                 f"  ↳ Projected: `{rel_st['projected']}`\n"
                 f"  ↳ How to get: {obtain_str}\n"
+                f"{price_line}"
                 f"  ↳ Signals: `{reasons}`"
             )
 
@@ -676,13 +679,14 @@ class DiscordBot:
                 if blob:
                     files.append((fname_att, blob, ctype))
                     fx_line = f"\n**Effects:** {', '.join(eff['tags'][:4])}" if eff.get("tags") else ""
+                    p_desc = f"\n**Price:** {price_str}" if price_str else ""
                     anim_badge = f" · {fcnt}f GIF" if ctype == "image/gif" else ""
                     embed_item: dict[str, Any] = {
                         "title": f"#{entry['item_id']} {entry['name']} ({entry['priority']}{anim_badge})",
                         "description": (
                             f"**Status:** `{rel_st['label']}`\n"
                             f"**Projected:** {rel_st['projected']}\n"
-                            f"**How to get:** {obtain_str}{fx_line}"
+                            f"**How to get:** {obtain_str}{p_desc}{fx_line}"
                         ),
                         "color": SHADE["LEAK"] if entry["priority"] == "P0" else SHADE["FEATURE"],
                     }
@@ -878,6 +882,7 @@ class DiscordBot:
             {"name": "release status", "value": f"`{rel_st['label']}`", "inline": True},
             {"name": "projected / window", "value": rel_st["projected"][:200], "inline": True},
             {"name": "how to get", "value": obtain["summary"][:1000], "inline": False},
+            {"name": "price", "value": obtain.get("price", "—")[:500], "inline": False},
             {"name": "rarity", "value": str(it.get("rarity", "—")), "inline": True},
             {"name": "type", "value": str(it.get("action_name") or it.get("action_type", "—")), "inline": True},
             {"name": "slot", "value": str(it.get("clothing_name") or "—"), "inline": True},
@@ -947,6 +952,7 @@ class DiscordBot:
             {"name": "release status", "value": f"`{rel_st['label']}`", "inline": True},
             {"name": "projected / window", "value": rel_st["projected"][:200], "inline": True},
             {"name": "how to obtain", "value": "\n".join(f"• {m}" for m in obtain["methods"])[:1000], "inline": False},
+            {"name": "price", "value": obtain.get("price", "—")[:500], "inline": False},
             {"name": "rarity / tier", "value": f"R{it.get('rarity', 0)} · {it.get('tier_name') or 'Standard'}", "inline": True},
             {"name": "type", "value": str(it.get("clothing_name") or it.get("action_name") or "—"), "inline": True},
         ]
@@ -987,6 +993,7 @@ class DiscordBot:
                 {"name": "release status", "value": f"`{rel_st['label']}` · {rel_st['projected']}", "inline": False},
                 {"name": "effects & animations", "value": eff["summary"][:1000], "inline": False},
                 {"name": "how to get", "value": obtain["summary"][:500], "inline": False},
+                {"name": "price", "value": obtain.get("price", "—")[:500], "inline": False},
             ]
             embed: dict[str, Any] = {
                 "title": f"#{it['id']} {it['name']} — {'Animated GIF (' + str(fcnt) + ' frames)' if ctype == 'image/gif' else 'Static Sprite'}",
