@@ -296,7 +296,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
             return _load_decoded_sheet(p) if p else None
 
         # Ensure base avatar sheets + item texture + official player_*_icon sheet are available
-        for base_ref in ("game/player_head.rttex", "game/player_eyes.rttex", "game/player_arm.rttex"):
+        for base_ref in ("game/player_head.rttex", "game/player_eyes.rttex", "game/player_arm.rttex", "game/player_feet.rttex"):
             if hub.local.resolve_sheet_path(base_ref) is None:
                 await hub.ensure_cdn_sheet(base_ref)
         tex = item.get("texture") or ""

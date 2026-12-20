@@ -1477,7 +1477,7 @@ class DiscordBot:
         it = next((h for h in hits if h["name"].lower() == q.lower() or str(h["id"]) == q), hits[0])
 
         # Ensure base avatar sheets, official _icon sheet, main sheet, and all XML renderer sheets are present!
-        for base_ref in ("game/player_head.rttex", "game/player_eyes.rttex", "game/player_arm.rttex"):
+        for base_ref in ("game/player_head.rttex", "game/player_eyes.rttex", "game/player_arm.rttex", "game/player_feet.rttex"):
             if self.hub.local.resolve_sheet_path(base_ref) is None:
                 await self.download_sheet(base_ref)
         tex = it.get("texture") or ""
@@ -1561,7 +1561,7 @@ class DiscordBot:
             return {"content": f"could not find any of: `{', '.join(missing)}`"}, None
 
         # Pre-download base avatar sheets + every referenced item/renderer sheet (including `game/pets/*`)!
-        for base_ref in ("game/player_head.rttex", "game/player_eyes.rttex", "game/player_arm.rttex"):
+        for base_ref in ("game/player_head.rttex", "game/player_eyes.rttex", "game/player_arm.rttex", "game/player_feet.rttex"):
             if self.hub.local.resolve_sheet_path(base_ref) is None:
                 await self.download_sheet(base_ref)
         for it in resolved_items:

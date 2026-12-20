@@ -41,7 +41,7 @@ from .item_animator import (
     summarize_item_effects,
 )
 from .rttex import crop_sprite_cell, guess_cell_size
-from .visual_studio import CLOTHING_SLOT_LAYOUT, _build_base_avatar
+from .visual_studio import CLOTHING_SLOT_LAYOUT, _build_avatar_layers, _extract_static_wearable
 from .watermark import (
     WATERMARK_INVITE,
     WATERMARK_TITLE,
@@ -113,7 +113,7 @@ def _load_official_icon(
 
 
 def _compose_on_avatar(
-    base_avatar: Image.Image,
+    avatar_layers: list[tuple[int, Image.Image, int, int]],
     layers: list[dict[str, Any]],
     sprites: dict[str, dict[str, Any]],
     grab: Callable[[str, tuple[int, int] | None], Image.Image | None],
@@ -131,14 +131,15 @@ def _compose_on_avatar(
     bob_px: int = 0,
     locked_canvas: tuple[int, int] = (102, 68),
 ) -> Image.Image:
-    """Render wearable item layers cleanly ON a real Growtopian avatar inside a locked-scale stage!"""
+    """Render wearable item layers cleanly ON a real layered Growtopian avatar inside a locked-scale stage!"""
     nat_w, nat_h = locked_canvas
     cx = (nat_w // 2 - 14) if include_pet else (nat_w // 2)
     cy = nat_h // 2 + 8
 
     drawables: list[tuple[int, Image.Image, int, int]] = []
-    # Base Growtopia character at z=48 (behind shirts/hats/hands/pets, in front of wings/backpacks/shoes)
-    drawables.append((48, base_avatar, cx - 16, cy - 16 + bob_px))
+    # Layered pixel-accurate Growtopia character (back arm=42, bare feet=46, head+body+eyes=48, front arm=68)
+    for av_z, av_im, av_dx, av_dy in avatar_layers:
+        drawables.append((av_z, av_im, cx - 16 + av_dx, cy - 16 + av_dy + bob_px))
 
     active = [ly for ly in layers if _layer_matches_mode(ly, mode)] if layers else []
     if not active and layers:
@@ -247,17 +248,22 @@ def render_showitem_sheet_gif(
             sheet_cache[k] = load_sheet(clean)
         return sheet_cache[k]
 
-    base_avatar = _build_base_avatar(get_sheet)
+    is_wearable = int(item.get("action_type") or 0) == 20
+    clothing_type = int(item.get("clothing_type") or 0)
+    has_xml = bool(renderer_data and (renderer_data.get("sprites") or {}))
+    base_avatar = _build_avatar_layers(
+        get_sheet,
+        has_shirt=(is_wearable and clothing_type == 1),
+        has_shoes=(is_wearable and clothing_type == 3 and not has_xml),
+    )
     icon_img = _load_official_icon(item, get_sheet)
-    raw_cell: Image.Image | None = None
-    if item.get("texture"):
+    raw_cell = _extract_static_wearable(item, get_sheet) if is_wearable else None
+    if raw_cell is None and item.get("texture"):
         sh = get_sheet(str(item["texture"]))
         if sh is not None:
             cs = guess_cell_size(str(item["texture"]), sh.width, sh.height)
             raw_cell = _crop_rect(sh, int(item.get("texture_x") or 0), int(item.get("texture_y") or 0), cs, cs)
 
-    is_wearable = int(item.get("action_type") or 0) == 20
-    clothing_type = int(item.get("clothing_type") or 0)
     effects = summarize_item_effects(item, renderer_data)
 
     # ---------------- Build Sorted Animated Stages ----------------
@@ -578,7 +584,7 @@ def render_showitem_sheet_gif(
                 bob = int(round(math.sin(ph_t * math.tau)))
                 im = _compose_on_avatar(
                     base_avatar, [], {}, lambda _s, _f=None: None, {}, set(), ph_t, "IDLE", pw, ph,
-                    static_wearable=raw_cell or icon_img, clothing_type=clothing_type, bob_px=bob, locked_canvas=(64, 52),
+                    static_wearable=raw_cell or icon_img, clothing_type=clothing_type, bob_px=bob, locked_canvas=(68, 56),
                 )
                 return im, "EQUIPPED (AVATAR)"
             stages.append({"label": "EQUIPPED (AVATAR)", "accent": (160, 225, 255, 235), "render": _r_wear_av})
@@ -597,7 +603,7 @@ def render_showitem_sheet_gif(
                         if _is_non_empty(c, 4):
                             anim_cells.append(c)
 
-        preview_src = anim_cells if anim_cells else ([raw_cell] if raw_cell is not None else ([icon_img] if icon_img is not None else []))
+        preview_src = anim_cells if len(anim_cells) > 1 else ([raw_cell] if raw_cell is not None else (anim_cells or ([icon_img] if icon_img is not None else [])))
         if preview_src:
             def _r_tile(fi: int, tot: int, pw: int, ph: int) -> tuple[Image.Image, str]:
                 src = preview_src[(fi // 3) % len(preview_src)]

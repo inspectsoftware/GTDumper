@@ -29,23 +29,27 @@ from .watermark import (
     _text_size,
 )
 
-# Growtopia clothing_type -> (layer_order, default_offset_xy) relative to 32x32 avatar center (0, 0)
-# Standard Growtopia avatar occupies roughly x=[-11..11], y=[-16..16] around center (0, 0)
+# Growtopia clothing_type -> (layer_order, default_offset_xy, label) relative to 32x32 avatar center (0, 0).
+# Measured directly against Growtopia's player_head (2,0), player_eyes (0,0), player_arm (8x16),
+# player_feet (0,0)+(0,1), player_shirt, player_pants, player_hair, player_hairhair & player_handitem sheets.
+# Base avatar z-layers: Back Arm=42, Bare Feet=46, Head+Torso+Eyes=48, Front Arm=68.
 CLOTHING_SLOT_LAYOUT: dict[int, tuple[int, tuple[int, int], str]] = {
-    6: (20, (0, -2), "Back / Wings"),       # Wings / Cape behind body
-    3: (40, (0, 6), "Feet / Shoes"),        # Shoes / Hoverboards
-    2: (45, (0, 4), "Pants"),               # Pants
-    1: (52, (0, 2), "Shirt"),               # Shirt
-    8: (55, (0, 1), "Neck / Aura"),         # Neck / Ances / Chest
-    4: (58, (0, -4), "Face"),               # Face / Eyes / Mask
-    7: (60, (0, -8), "Hair"),               # Hair
-    0: (65, (0, -10), "Hat"),               # Hat
-    5: (70, (8, 2), "Hand"),                # Hand item
+    6: (20, (0, 0), "Back / Wings"),       # Wings / Cape behind body & back arm
+    3: (49, (0, -1), "Feet / Shoes"),      # Paired left+right shoes aligned directly over ankles/feet
+    2: (50, (0, 0), "Pants"),              # Pants aligned over legs/waist (y=24..30)
+    1: (52, (0, 0), "Shirt"),              # Shirt aligned over torso (y=15..24, behind front arm)
+    8: (55, (0, 0), "Neck / Aura"),        # Chest / Neck accessory (y=16..32)
+    4: (58, (0, 0), "Face"),               # Face / Shades / Mask aligned over eyes (y=3..8)
+    7: (60, (0, -14), "Hair"),             # Hair hugging the Growtopian head (y=0..15)
+    0: (64, (0, -14), "Hat"),              # Hat resting on forehead / crown
+    5: (72, (-6, 16), "Hand"),             # Hand item grip gap (15,8) centered over front fist (9,25)
 }
 
+DEFAULT_SKIN_RGB: tuple[int, int, int] = (218, 174, 144)
 
-def _tint_skin(img: Image.Image, rgb: tuple[int, int, int] = (242, 202, 166)) -> Image.Image:
-    """Multiply grayscale Growtopia base avatar sprites with warm default skin tone."""
+
+def _tint_skin(img: Image.Image, rgb: tuple[int, int, int] = DEFAULT_SKIN_RGB) -> Image.Image:
+    """Multiply grayscale Growtopia base avatar sprites with default skin tone."""
     arr = np.array(img).astype(np.float32)
     arr[:, :, 0] = arr[:, :, 0] * (rgb[0] / 255.0)
     arr[:, :, 1] = arr[:, :, 1] * (rgb[1] / 255.0)
@@ -53,39 +57,134 @@ def _tint_skin(img: Image.Image, rgb: tuple[int, int, int] = (242, 202, 166)) ->
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGBA")
 
 
-def _build_base_avatar(load_sheet: Callable[[str], Image.Image | None]) -> Image.Image:
-    """Build a crisp 32x32 classic Growtopia character silhouette using game/player_head + player_eyes + player_arm."""
-    canvas = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+def _shade_player_eyes(eyes_cell: Image.Image, skin: tuple[int, int, int] = DEFAULT_SKIN_RGB) -> Image.Image:
+    """Apply authentic Growtopia eyelid, sclera-rim & dark mouth shading to player_eyes (0,0)."""
+    arr = np.array(eyes_cell).copy()
+    mask_gray = (arr[:, :, 3] > 20) & (arr[:, :, 0] == 230) & (arr[:, :, 1] == 230) & (arr[:, :, 2] == 230)
+    h, w = mask_gray.shape
+    ys = np.arange(h)[:, None]
+    # Top eyelids (y <= 4) -> shaded skin tone
+    lid_m = mask_gray & (ys <= 4)
+    arr[lid_m, 0] = int(skin[0] * 0.82)
+    arr[lid_m, 1] = int(skin[1] * 0.82)
+    arr[lid_m, 2] = int(skin[2] * 0.82)
+    # Eye rim shadow (5 <= y <= 10) -> soft recessed skin shadow
+    rim_m = mask_gray & (ys >= 5) & (ys <= 10)
+    arr[rim_m, 0] = int(skin[0] * 0.68)
+    arr[rim_m, 1] = int(skin[1] * 0.68)
+    arr[rim_m, 2] = int(skin[2] * 0.68)
+    # Mouth / smile (y >= 11) -> dark skin outline
+    mouth_m = mask_gray & (ys >= 11)
+    arr[mouth_m, 0] = int(skin[0] * 0.38)
+    arr[mouth_m, 1] = int(skin[1] * 0.38)
+    arr[mouth_m, 2] = int(skin[2] * 0.38)
+    return Image.fromarray(arr, mode="RGBA")
+
+
+def _extract_static_wearable(
+    item: dict[str, Any],
+    load_sheet: Callable[[str], Image.Image | None],
+) -> Image.Image | None:
+    """Extract a wearable's sprite cell, auto-pairing Left+Right foot cells on player_feet sheets."""
+    tex = str(item.get("texture") or "")
+    if not tex:
+        return None
+    sh = load_sheet(tex)
+    if sh is None:
+        return None
+    cs = guess_cell_size(tex, sh.width, sh.height)
+    tx, ty = int(item.get("texture_x") or 0), int(item.get("texture_y") or 0)
+    cell = _crop_rect(sh, tx, ty, cs, cs)
+    if int(item.get("clothing_type") or 0) == 3 and cs == 32:
+        bb = cell.getbbox()
+        if bb and bb[1] >= 20:
+            # Right-foot-only cell (x0 >= 15) pairs with left foot one row above (ty - 1)
+            if bb[0] >= 15 and ty > 0:
+                pair = _crop_rect(sh, tx, ty - 1, cs, cs)
+                pbb = pair.getbbox()
+                if pbb and pbb[1] >= 20 and pbb[2] <= 21:
+                    merged = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+                    merged.alpha_composite(pair, (0, 0))
+                    merged.alpha_composite(cell, (0, 0))
+                    return merged
+            # Left-foot-only cell (x1 <= 21) pairs with right foot one row below (ty + 1)
+            elif bb[2] <= 21 and (ty + 1) * cs < sh.height:
+                pair = _crop_rect(sh, tx, ty + 1, cs, cs)
+                pbb = pair.getbbox()
+                if pbb and pbb[1] >= 20 and pbb[0] >= 15:
+                    merged = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+                    merged.alpha_composite(cell, (0, 0))
+                    merged.alpha_composite(pair, (0, 0))
+                    return merged
+    return cell
+
+
+def _build_avatar_layers(
+    load_sheet: Callable[[str], Image.Image | None],
+    has_shirt: bool = False,
+    has_shoes: bool = False,
+    skin: tuple[int, int, int] = DEFAULT_SKIN_RGB,
+) -> list[tuple[int, Image.Image, int, int]]:
+    """Build pixel-accurate layered Growtopia character parts as `(z_order, img, dx_rel, dy_rel)`
+    relative to the 32x32 avatar top-left so Shirts/Pants/Shoes/Wings/Hand items interleave accurately!"""
     head_sh = load_sheet("game/player_head.rttex")
     eyes_sh = load_sheet("game/player_eyes.rttex")
     arm_sh = load_sheet("game/player_arm.rttex")
+    feet_sh = load_sheet("game/player_feet.rttex")
 
     if head_sh is not None:
-        head = _tint_skin(_crop_rect(head_sh, 0, 0, 32, 32))
-        canvas.alpha_composite(head, (0, 0))
-        if eyes_sh is not None:
-            eyes = _crop_rect(eyes_sh, 0, 0, 32, 32)
-            canvas.alpha_composite(eyes, (0, 0))
+        layers: list[tuple[int, Image.Image, int, int]] = []
+        # 1. Back arm (right side behind torso, slightly darkened for depth)
         if arm_sh is not None:
-            arm = _tint_skin(arm_sh.crop((0, 0, min(8, arm_sh.width), min(12, arm_sh.height))))
-            canvas.alpha_composite(arm, (12, 16))
-        return canvas
+            arm_raw = arm_sh.crop((0, 0, min(8, arm_sh.width), min(12, arm_sh.height)))
+            back_rgb = (int(skin[0] * 0.92), int(skin[1] * 0.92), int(skin[2] * 0.92))
+            layers.append((42, _tint_skin(arm_raw, back_rgb), 21, 17))
+
+        # 2. Bare left + right feet at y=-1 so ankles (y=28) join legs (y=27) seamlessly
+        if not has_shoes and feet_sh is not None:
+            feet_layer = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+            feet_layer.alpha_composite(_tint_skin(_crop_rect(feet_sh, 0, 0, 32, 32), skin), (0, 0))
+            if feet_sh.height >= 64:
+                feet_layer.alpha_composite(_tint_skin(_crop_rect(feet_sh, 0, 1, 32, 32), skin), (0, 0))
+            layers.append((46, feet_layer, 0, -1))
+
+        # 3. Head + Torso + Bare Legs: col 2 = overalls+bare legs, col 3 = bare chest+bare legs (for shirts)
+        col = 3 if (has_shirt and head_sh.width >= 128) else (2 if head_sh.width >= 96 else 0)
+        body = _tint_skin(_crop_rect(head_sh, col, 0, 32, 32), skin)
+        if eyes_sh is not None:
+            body.alpha_composite(_shade_player_eyes(_crop_rect(eyes_sh, 0, 0, 32, 32), skin), (0, 0))
+        layers.append((48, body, 0, 0))
+
+        # 4. Front arm (left side IN FRONT of shirts/pants, directly behind held hand items!)
+        if arm_sh is not None:
+            arm_raw = arm_sh.crop((0, 0, min(8, arm_sh.width), min(12, arm_sh.height)))
+            layers.append((68, _tint_skin(arm_raw, skin), 6, 17))
+        return layers
 
     # Clean procedural Growtopia-proportioned fallback silhouette if base sheets aren't extracted yet
+    canvas = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
     d = ImageDraw.Draw(canvas)
-    skin = (238, 198, 162, 255)
+    skin_rgba = (*skin, 255)
     outline = (62, 46, 36, 255)
-    # Head (classic square Growtopian head)
-    d.rectangle([7, 2, 25, 18], fill=skin, outline=outline, width=1)
-    # Eyes
-    d.rectangle([15, 7, 17, 11], fill=(255, 255, 255, 255))
-    d.rectangle([16, 8, 17, 11], fill=(28, 32, 42, 255))
-    d.rectangle([21, 7, 23, 11], fill=(255, 255, 255, 255))
-    d.rectangle([22, 8, 23, 11], fill=(28, 32, 42, 255))
-    # Torso + legs
-    d.rectangle([10, 18, 22, 26], fill=(100, 130, 165, 255), outline=outline, width=1)
-    d.rectangle([10, 26, 15, 31], fill=skin, outline=outline, width=1)
-    d.rectangle([17, 26, 22, 31], fill=skin, outline=outline, width=1)
+    d.rectangle([5, 0, 26, 15], fill=skin_rgba, outline=outline, width=1)
+    d.rectangle([13, 5, 17, 7], fill=(255, 255, 255, 255))
+    d.rectangle([16, 5, 17, 6], fill=(20, 24, 30, 255))
+    d.rectangle([21, 5, 25, 7], fill=(255, 255, 255, 255))
+    d.rectangle([24, 5, 25, 6], fill=(20, 24, 30, 255))
+    d.rectangle([8, 16, 23, 25], fill=(186, 148, 122, 255), outline=outline, width=1)
+    d.rectangle([8, 25, 13, 30], fill=skin_rgba, outline=outline, width=1)
+    d.rectangle([20, 25, 24, 30], fill=skin_rgba, outline=outline, width=1)
+    return [(48, canvas, 0, 0)]
+
+
+def _build_base_avatar(load_sheet: Callable[[str], Image.Image | None]) -> Image.Image:
+    """Build a flattened crisp 32x32 classic Growtopia character silhouette."""
+    canvas = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    for _, part, dx, dy in sorted(_build_avatar_layers(load_sheet), key=lambda x: x[0]):
+        sx0, sy0 = max(0, -dx), max(0, -dy)
+        sx1, sy1 = min(part.width, 32 - dx), min(part.height, 32 - dy)
+        if sx1 > sx0 and sy1 > sy0:
+            canvas.alpha_composite(part.crop((sx0, sy0, sx1, sy1)), (max(0, dx), max(0, dy)))
     return canvas
 
 
@@ -106,8 +205,6 @@ def render_avatar_tryon_gif(
             sheet_cache[key] = load_sheet(clean)
         return sheet_cache[key]
 
-    base_avatar = _build_base_avatar(get_sheet)
-
     # Pre-parse XML renderers & static sprites for every equipped item
     equipped_entries: list[dict[str, Any]] = []
     for it in items[:8]:
@@ -120,15 +217,10 @@ def render_avatar_tryon_gif(
             except Exception:
                 rdata = None
 
-        static_img: Image.Image | None = None
-        if it.get("texture"):
-            sh = get_sheet(str(it["texture"]))
-            if sh is not None:
-                cs = guess_cell_size(str(it["texture"]), sh.width, sh.height)
-                static_img = _crop_rect(sh, int(it.get("texture_x") or 0), int(it.get("texture_y") or 0), cs, cs)
+        static_img = _extract_static_wearable(it, get_sheet)
 
         ct = int(it.get("clothing_type") or 0)
-        slot_order, slot_off, slot_name = CLOTHING_SLOT_LAYOUT.get(ct, (65, (0, -2), "Cosmetic"))
+        slot_order, slot_off, slot_name = CLOTHING_SLOT_LAYOUT.get(ct, (65, (0, 0), "Cosmetic"))
         equipped_entries.append({
             "item": it,
             "rdata": rdata,
@@ -137,6 +229,10 @@ def render_avatar_tryon_gif(
             "slot_offset": slot_off,
             "slot_name": slot_name,
         })
+
+    has_shirt = any(int(e["item"].get("clothing_type") or 0) == 1 for e in equipped_entries)
+    has_shoes = any(int(e["item"].get("clothing_type") or 0) == 3 and not e["rdata"] for e in equipped_entries)
+    avatar_layers = _build_avatar_layers(get_sheet, has_shirt=has_shirt, has_shoes=has_shoes)
 
     # Native virtual stage: 160x120 around avatar origin (72, 72) so large wings + companion pets fit effortlessly!
     nat_w, nat_h = 160, 120
@@ -200,8 +296,9 @@ def render_avatar_tryon_gif(
 
         # Collect all drawables: (z_order, img, dest_x, dest_y) in native pixels
         drawables: list[tuple[int, Image.Image, int, int]] = []
-        # Base Growtopia character sits at z=48 (after wings/shoes/pants, before shirts/chest/hair/hat/hand/pet!)
-        drawables.append((48, base_avatar, origin_x - 16, origin_y - 16 + bob_y))
+        # Layered pixel-accurate Growtopia avatar (back arm, bare feet, head+torso+eyes, front arm!)
+        for av_z, av_im, av_dx, av_dy in avatar_layers:
+            drawables.append((av_z, av_im, origin_x - 16 + av_dx, origin_y - 16 + av_dy + bob_y))
 
         pet_slot_idx = 0
         for ent in equipped_entries:
