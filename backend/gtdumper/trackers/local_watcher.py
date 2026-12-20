@@ -42,29 +42,82 @@ class LocalGrowtopiaEngine:
         return latest_extracted_baseline(self.config)
 
     def resolve_sheet_path(self, sheet_name: str, prefer_cdn: bool = True) -> Path | None:
-        """Resolve the freshest `.rttex` sheet across downloaded CDN buckets, local/extracted `cache/game`, and `game/`."""
-        clean = Path(sheet_name).name
+        """Resolve the freshest `.rttex` sheet across downloaded CDN buckets & local/extracted baselines.
+
+        Supports both flat basenames (`tiles_page18.rttex`) and relative paths
+        (`game/pets/p_cryvern.rttex`, `interface/large/store_buttons/store_buttons44.rttex`).
+        """
+        rel = sheet_name.strip().replace("\\", "/").lstrip("/")
+        if not rel:
+            return None
+        if not rel.lower().endswith(".rttex"):
+            rel += ".rttex"
+        if rel.lower().startswith("cache/"):
+            rel = rel[6:]
+        clean = Path(rel).name
+        has_subdir = "/" in rel
+
         if prefer_cdn:
             cdn_root = self.config.snapshots_dir / "cdn"
             if cdn_root.exists():
-                candidates = sorted(
-                    cdn_root.glob(f"*/cache/game/{clean}"),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-                if candidates:
-                    return candidates[0]
+                patterns = []
+                if has_subdir:
+                    patterns.extend([f"*/cache/{rel}", f"*/{rel}"])
+                patterns.extend([
+                    f"*/cache/game/{clean}",
+                    f"*/cache/game/pets/{clean}",
+                    f"*/cache/interface/large/store_buttons/{clean}",
+                    f"*/cache/interface/large/{clean}",
+                ])
+                for pat in patterns:
+                    candidates = sorted(
+                        cdn_root.glob(pat),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if candidates:
+                        return candidates[0]
+
         gt = self.effective_gt_dir()
         if gt:
-            for sub in (
+            candidates_local: list[Path] = []
+            if has_subdir:
+                candidates_local.extend([gt / "cache" / rel, gt / rel])
+            candidates_local.extend([
                 gt / "cache" / "game" / clean,
                 gt / "game" / clean,
+                gt / "cache" / "game" / "pets" / clean,
+                gt / "game" / "pets" / clean,
+                gt / "cache" / "interface" / "large" / "store_buttons" / clean,
+                gt / "interface" / "large" / "store_buttons" / clean,
                 gt / "cache" / "interface" / "large" / clean,
                 gt / "interface" / "large" / clean,
                 gt / "interface" / clean,
-            ):
-                if sub.exists():
+            ])
+            for sub in candidates_local:
+                if sub.is_file():
                     return sub
+        return None
+
+    def resolve_audio_path(self, audio_ref: str) -> Path | None:
+        """Resolve an audio file (`.wav`/`.ogg`) across CDN snapshots and local/extracted Growtopia dirs."""
+        rel = audio_ref.strip().replace("\\", "/").lstrip("/")
+        if not rel:
+            return None
+        if rel.lower().startswith("cache/"):
+            rel = rel[6:]
+        clean = Path(rel).name
+        cdn_root = self.config.snapshots_dir / "cdn"
+        if cdn_root.exists():
+            for pat in (f"*/cache/{rel}", f"*/cache/audio/{clean}", f"*/audio/{clean}"):
+                hits = sorted(cdn_root.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)
+                if hits:
+                    return hits[0]
+        gt = self.effective_gt_dir()
+        if gt:
+            for cand in (gt / "cache" / rel, gt / rel, gt / "cache" / "audio" / clean, gt / "audio" / clean):
+                if cand.is_file():
+                    return cand
         return None
 
     def list_available_sheets(self) -> list[dict[str, Any]]:

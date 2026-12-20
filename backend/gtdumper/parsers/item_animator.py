@@ -49,23 +49,50 @@ STAGE_LABELS: dict[str, str] = {
     "OnMove": "Move Trail FX",
 }
 
-# Back-to-front visual layering order for Growtopia RenderRules
+# Back-to-front visual layering order for ALL Growtopia RenderRules
 LAYER_ORDER: dict[str, int] = {
     "RenderBehind": 10,
     "RenderBackpack": 20,
+    "RenderChestBackItem": 25,
+    "RenderBackArm": 28,
     "RenderBackHandItem": 30,
     "RenderShoes": 40,
     "RenderPants": 45,
     "RenderChestItem": 50,
     "RenderShirt": 52,
     "RenderNeck": 55,
+    "RenderFaceItem": 57,
     "RenderMask": 58,
     "RenderHair": 60,
     "RenderHat": 65,
+    "RenderFrontArm": 68,
     "RenderHandItem": 70,
     "RenderFrontpack": 80,
+    "RenderTransform": 82,
     "RenderPet": 85,
     "RenderInFront": 90,
+}
+
+WEARABLE_RULES: set[str] = {
+    "RenderBehind",
+    "RenderBackpack",
+    "RenderChestBackItem",
+    "RenderBackArm",
+    "RenderBackHandItem",
+    "RenderShoes",
+    "RenderPants",
+    "RenderChestItem",
+    "RenderShirt",
+    "RenderNeck",
+    "RenderFaceItem",
+    "RenderMask",
+    "RenderHair",
+    "RenderHat",
+    "RenderFrontArm",
+    "RenderHandItem",
+    "RenderFrontpack",
+    "RenderTransform",
+    "RenderInFront",
 }
 
 
@@ -188,27 +215,47 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
             "frame": _parse_int_pair(sp.attrib.get("frame"), (0, 0)),
         }
 
-    # 2. Sprite frame animations & curve/pulse animations
+    # 2. Sprite frame animations & curve/pulse animations (preserving <SequenceAnimation playOnState> inheritance!)
     animations: list[dict[str, Any]] = []
     pulse_sprites: set[str] = set()
-    for anim in root.iter("SpriteAnimation"):
-        frames = [_parse_int_pair(f.text, (0, 0)) for f in anim.findall("Frame") if f.text and "," in f.text]
-        if not frames:
-            continue
-        anim_time = int(_safe_float(anim.attrib.get("animTime"), 600.0))
-        animations.append({
-            "name": anim.attrib.get("name", ""),
-            "sprite": anim.attrib.get("sprite", ""),
-            "play_on_state": anim.attrib.get("playOnState", ""),
-            "anim_time_ms": max(150, anim_time),
-            "is_loop": anim.attrib.get("isLoop", "true").lower() == "true",
-            "frames": frames,
-        })
-    for tag in ("SpriteCurveAnimation", "SpriteSinPulseAnimation"):
-        for ca in root.iter(tag):
-            sp_ref = ca.attrib.get("sprite", "")
-            if sp_ref:
-                pulse_sprites.add(sp_ref)
+
+    def _walk_anims(node: ET.Element, inherited_state: str = "") -> None:
+        for child in node:
+            cur_state = child.attrib.get("playOnState") or inherited_state
+            if child.tag == "SpriteAnimation":
+                frames = [_parse_int_pair(f.text, (0, 0)) for f in child.findall("Frame") if f.text and "," in f.text]
+                if frames:
+                    anim_time = int(_safe_float(child.attrib.get("animTime"), 600.0))
+                    animations.append({
+                        "name": child.attrib.get("name", ""),
+                        "sprite": child.attrib.get("sprite", ""),
+                        "play_on_state": cur_state,
+                        "anim_time_ms": max(150, anim_time),
+                        "is_loop": child.attrib.get("isLoop", "true").lower() == "true",
+                        "frames": frames,
+                    })
+            elif child.tag in ("SpriteCurveAnimation", "SpriteSinPulseAnimation"):
+                sp_ref = child.attrib.get("sprite", "")
+                if sp_ref:
+                    pulse_sprites.add(sp_ref)
+            else:
+                _walk_anims(child, cur_state)
+
+    anims_root = root.find(".//Animations")
+    if anims_root is not None:
+        _walk_anims(anims_root)
+    else:
+        for anim in root.iter("SpriteAnimation"):
+            frames = [_parse_int_pair(f.text, (0, 0)) for f in anim.findall("Frame") if f.text and "," in f.text]
+            if frames:
+                animations.append({
+                    "name": anim.attrib.get("name", ""),
+                    "sprite": anim.attrib.get("sprite", ""),
+                    "play_on_state": anim.attrib.get("playOnState", ""),
+                    "anim_time_ms": max(150, int(_safe_float(anim.attrib.get("animTime"), 600.0))),
+                    "is_loop": anim.attrib.get("isLoop", "true").lower() == "true",
+                    "frames": frames,
+                })
 
     # 3. RenderOptions
     render_options: dict[str, str] = {}
@@ -218,36 +265,47 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
             if k:
                 render_options[k] = (s.text or "").strip()
 
-    # 4. Collect RenderRules: SpriteRender layers + ParticleSystemUpdate stage bindings!
+    # 4. Collect RenderRules: walk recursively so <Group onState="..."> propagates to SpriteRender & ParticleSystemUpdate!
     render_layers: list[dict[str, Any]] = []
     ps_stage_from_rules: dict[str, tuple[str, str]] = {}
     rr = root.find("RenderRules")
     if rr is not None:
+        def _walk_rule(node: ET.Element, rtag: str, inherited_state: str = "") -> None:
+            for ch in node:
+                cur_state = ch.attrib.get("onState") or ch.attrib.get("onAction") or inherited_state
+                if ch.tag == "ParticleSystemUpdate":
+                    ps_name = ch.attrib.get("name", "")
+                    if ps_name:
+                        ps_stage_from_rules.setdefault(ps_name, (rtag, cur_state))
+                elif ch.tag == "SpriteRender":
+                    sname = ch.attrib.get("name", "")
+                    if sname and sname in sprites:
+                        fx, fy = _parse_int_pair(ch.attrib.get("flip"), (0, 0))
+                        ox, oy = _parse_int_pair(ch.attrib.get("offset"), (0, 0))
+                        sx, sy = _parse_float_pair(ch.attrib.get("scale"), (1.0, 1.0))
+                        # Prefer alignmentRight (character facing right — standard showcase view), then alignment, then alignmentLeft
+                        align = (
+                            ch.attrib.get("alignmentRight")
+                            or ch.attrib.get("alignment")
+                            or ch.attrib.get("alignmentLeft")
+                            or "CENTER"
+                        ).upper()
+                        render_layers.append({
+                            "rule": rtag,
+                            "order": LAYER_ORDER.get(rtag, 50),
+                            "sprite": sname,
+                            "offset": (ox, oy),
+                            "flip_x": fx != 0,
+                            "flip_y": fy != 0,
+                            "scale": (max(0.25, min(2.5, sx)), max(0.25, min(2.5, sy))),
+                            "on_state": cur_state,
+                            "alignment": align,
+                        })
+                else:
+                    _walk_rule(ch, rtag, cur_state)
+
         for rule in rr:
-            rtag = rule.tag
-            for psu in rule.iter("ParticleSystemUpdate"):
-                ps_name = psu.attrib.get("name", "")
-                if ps_name:
-                    on_st = psu.attrib.get("onState") or psu.attrib.get("onAction") or ""
-                    ps_stage_from_rules.setdefault(ps_name, (rtag, on_st))
-            for sr in rule.iter("SpriteRender"):
-                sname = sr.attrib.get("name", "")
-                if not sname or sname not in sprites:
-                    continue
-                fx, fy = _parse_int_pair(sr.attrib.get("flip"), (0, 0))
-                ox, oy = _parse_int_pair(sr.attrib.get("offset"), (0, 0))
-                sx, sy = _parse_float_pair(sr.attrib.get("scale"), (1.0, 1.0))
-                render_layers.append({
-                    "rule": rtag,
-                    "order": LAYER_ORDER.get(rtag, 50),
-                    "sprite": sname,
-                    "offset": (ox, oy),
-                    "flip_x": fx != 0,
-                    "flip_y": fy != 0,
-                    "scale": (max(0.25, min(2.5, sx)), max(0.25, min(2.5, sy))),
-                    "on_state": sr.attrib.get("onState", ""),
-                    "alignment": sr.attrib.get("alignment", ""),
-                })
+            _walk_rule(rule, rule.tag, rule.attrib.get("onState", ""))
     render_layers.sort(key=lambda ly: ly["order"])
 
     # 5. ParticleSystems (enriched with RenderRules stage triggers!)
@@ -425,6 +483,25 @@ def _layer_matches_mode(layer: dict[str, Any], mode: str) -> bool:
     return True
 
 
+def _aligned_top_left(ox: int, oy: int, w: int, h: int, alignment: str) -> tuple[int, int]:
+    """Exact Growtopia SpriteRender alignment anchor math (verified against wing & 2-piece board XMLs)."""
+    al = (alignment or "CENTER").upper()
+    if "LEFT" in al:
+        x0 = ox
+    elif "RIGHT" in al:
+        x0 = ox - w
+    else:
+        x0 = ox - w // 2
+
+    if "UPPER" in al or al.startswith("UP_"):
+        y0 = oy
+    elif "DOWN" in al or "BOTTOM" in al:
+        y0 = oy - h
+    else:
+        y0 = oy - h // 2
+    return x0, y0
+
+
 def _compose_layers_onto_tile(
     layers: list[dict[str, Any]],
     sprites: dict[str, dict[str, Any]],
@@ -436,19 +513,34 @@ def _compose_layers_onto_tile(
     tile_w: int,
     tile_h: int,
     scale: int,
+    fallback_img: Image.Image | None = None,
 ) -> Image.Image:
     """Render an item's RenderRules layers cleanly centered inside a showcase tile."""
     active = [ly for ly in layers if _layer_matches_mode(ly, mode)]
     if not active:
         active = layers[:3]
 
-    # Pre-fetch bitmaps + compute real relative bounding box using actual XML offsets!
-    drawn: list[tuple[Image.Image, int, int]] = []
-    # Check if a sprite appears BOTH unflipped and flipped (true mirrored wing pair)
+    # Deduplicate same sprite appearing in mutually-exclusive RenderPet vs wearable rules (e.g. Slayer7sNevermore)
+    seen_pet_wearable: dict[str, str] = {}
+    deduped: list[dict[str, Any]] = []
+    for ly in active:
+        spn = ly["sprite"]
+        prev_rule = seen_pet_wearable.get(spn)
+        if prev_rule and prev_rule != ly["rule"] and (prev_rule == "RenderPet" or ly["rule"] == "RenderPet"):
+            continue
+        seen_pet_wearable[spn] = ly["rule"]
+        deduped.append(ly)
+    active = deduped
+
+    has_wearable = any(ly["rule"] in WEARABLE_RULES for ly in active)
+    has_pet = any(ly["rule"] == "RenderPet" for ly in active)
+
+    # Check if a sprite appears BOTH unflipped and flipped WITHOUT explicit alignment (older wing XMLs)
     sprite_flips: dict[str, set[bool]] = {}
     for ly in active:
         sprite_flips.setdefault(ly["sprite"], set()).add(bool(ly["flip_x"]))
 
+    drawn: list[tuple[Image.Image, int, int]] = []
     for ly in active:
         sname = ly["sprite"]
         sp_img = grab(sname, overrides.get(sname))
@@ -470,31 +562,53 @@ def _compose_layers_onto_tile(
             sp_img = _tint_alpha(sp_img, alpha_p)
 
         ox, oy = ly["offset"]
-        # Mirrored wing pair: spread left/right wing halves cleanly around center without shifting other layers (like s_strap!)
-        if len(sprite_flips.get(sname, set())) == 2:
+        align = ly.get("alignment") or "CENTER"
+
+        # If both a floating companion pet AND wearable item exist (e.g., iCZE's Cryvern), place pet neatly beside it!
+        if has_wearable and has_pet and ly["rule"] == "RenderPet" and ox == 0 and oy == 0:
+            ox, oy = 74, -22
+
+        # Fallback symmetrical spread ONLY when mirrored wing pair lacks explicit LEFT/RIGHT alignment & offset
+        if len(sprite_flips.get(sname, set())) == 2 and align == "CENTER" and ox == 0:
             ox = (-sp_img.width // 2 + 2) if not ly["flip_x"] else (sp_img.width // 2 - 2)
-        drawn.append((sp_img, ox, oy))
+
+        x0, y0 = _aligned_top_left(ox, oy, sp_img.width, sp_img.height, align)
+        drawn.append((sp_img, x0, y0))
 
     if not drawn:
-        return Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
+        if fallback_img is not None and _is_non_empty(fallback_img, min_pixels=4):
+            drawn = [(fallback_img, 0, 0)]
+        else:
+            return Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
 
-    # Compute tight bounding box in native pixels so composition is always perfectly centered
-    min_x = min(ox - im.width // 2 for im, ox, _ in drawn)
-    max_x = max(ox + (im.width - im.width // 2) for im, ox, _ in drawn)
-    min_y = min(oy - im.height // 2 for im, _, oy in drawn)
-    max_y = max(oy + (im.height - im.height // 2) for im, _, oy in drawn)
+    min_x = min(x0 for _, x0, _ in drawn)
+    max_x = max(x0 + im.width for im, x0, _ in drawn)
+    min_y = min(y0 for _, _, y0 in drawn)
+    max_y = max(y0 + im.height for im, _, y0 in drawn)
 
     bw = max(1, max_x - min_x)
     bh = max(1, max_y - min_y)
     comp = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
-    for im, ox, oy in drawn:
-        px = (ox - im.width // 2) - min_x
-        py = (oy - im.height // 2) - min_y
-        comp.alpha_composite(im, (px, py))
+    for im, x0, y0 in drawn:
+        comp.alpha_composite(im, (x0 - min_x, y0 - min_y))
+
+    # Tight-crop to actual visible non-empty pixels (+2px pad) so transparent 64x64 cell margins never shrink the art!
+    vis_box = comp.getbbox()
+    if vis_box:
+        x0_v = max(0, vis_box[0] - 2)
+        y0_v = max(0, vis_box[1] - 2)
+        x1_v = min(comp.width, vis_box[2] + 2)
+        y1_v = min(comp.height, vis_box[3] + 2)
+        comp = comp.crop((x0_v, y0_v, x1_v, y1_v))
+        bw, bh = comp.size
 
     # Fit cleanly inside tile_w x tile_h using crisp integer nearest-neighbor scaling
-    fit_scale = min(scale, max(1, (tile_w - 16) // bw), max(1, (tile_h - 16) // bh))
-    scaled = comp.resize((bw * fit_scale, bh * fit_scale), Image.Resampling.NEAREST)
+    fit_scale = min(scale, max(1, (tile_w - 16) // max(1, bw)), max(1, (tile_h - 16) // max(1, bh)))
+    if bw * fit_scale > tile_w - 8 or bh * fit_scale > tile_h - 8:
+        ratio = min((tile_w - 8) / max(1, bw), (tile_h - 8) / max(1, bh))
+        scaled = comp.resize((max(4, int(bw * ratio)), max(4, int(bh * ratio))), Image.Resampling.NEAREST)
+    else:
+        scaled = comp.resize((bw * fit_scale, bh * fit_scale), Image.Resampling.NEAREST)
     out = Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
     out.alpha_composite(scaled, ((tile_w - scaled.width) // 2, (tile_h - scaled.height) // 2))
     return out
@@ -605,6 +719,7 @@ def render_renderer_gif(
     load_sheet: Callable[[str], Image.Image | None],
     scale: int = 3,
     item_title: str = "",
+    fallback_item: dict[str, Any] | None = None,
 ) -> tuple[bytes, int] | None:
     """Render a sorted multi-stage showcase GIF covering all item animations, punch VFX, passive VFX & break FX!"""
     sprites = renderer_data.get("sprites") or {}
@@ -628,23 +743,36 @@ def render_renderer_gif(
             "flip_y": False,
             "scale": (1.0, 1.0),
             "on_state": "",
-            "alignment": "",
+            "alignment": "CENTER",
         }]
     primary_names = {ly["sprite"] for ly in primary_layers}
 
     sheet_cache: dict[str, Image.Image | None] = {}
 
     def get_sheet(file_ref: str) -> Image.Image | None:
-        key = Path(file_ref).name.lower()
+        # Preserve relative subdirectory path (e.g. `game/pets/p_cryvern.rttex`)!
+        clean_ref = file_ref.strip().replace("\\", "/").lstrip("/")
+        key = clean_ref.lower()
         if key not in sheet_cache:
-            sheet_cache[key] = load_sheet(Path(file_ref).name)
+            sheet_cache[key] = load_sheet(clean_ref)
         return sheet_cache[key]
+
+    # Prepare optional items.dat sprite fallback (covers XMLs like KuwiisTutelar with empty fileName)
+    fallback_img: Image.Image | None = None
+    if fallback_item and fallback_item.get("texture"):
+        fb_sh = get_sheet(str(fallback_item["texture"]))
+        if fb_sh is not None:
+            cs = guess_cell_size(str(fallback_item["texture"]), fb_sh.width, fb_sh.height)
+            fallback_img = _crop_rect(fb_sh, int(fallback_item.get("texture_x") or 0), int(fallback_item.get("texture_y") or 0), cs, cs)
 
     def grab(sp_name: str, frame_xy: tuple[int, int] | None = None) -> Image.Image | None:
         sp = sprites.get(sp_name)
-        if not sp or not sp.get("file"):
+        if not sp:
             return None
-        sh = get_sheet(sp["file"])
+        fref = sp.get("file") or ""
+        if not fref:
+            return fallback_img
+        sh = get_sheet(fref)
         if sh is None:
             return None
         fx, fy = frame_xy if frame_xy is not None else sp["frame"]
@@ -658,7 +786,7 @@ def render_renderer_gif(
     idle_anims = [
         a for a in animations
         if a["sprite"] in primary_names
-        and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("idle", "equip", "blink", "sleep"))
+        and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("idle", "equip", "blink", "sleep", "punch.no"))
     ]
     move_anims = [
         a for a in animations
@@ -668,7 +796,8 @@ def render_renderer_gif(
     punch_anims = [
         a for a in animations
         if a["sprite"] in primary_names
-        and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("punch", "attack", "fire", "shoot"))
+        and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("punch.yes", "a_punch", "attack", "fire", "shoot"))
+        and "punch.no" not in a["play_on_state"].lower()
     ]
     # Any other multi-frame primary anims go into idle/move
     other_primary = [a for a in animations if a["sprite"] in primary_names and a not in idle_anims and a not in move_anims and a not in punch_anims]
@@ -683,8 +812,8 @@ def render_renderer_gif(
     stages: list[dict[str, Any]] = []
 
     # -------- STAGE 1: IDLE / EQUIP (+ Blink / Glow Pulse) --------
-    idle_seq: list[tuple[dict[str, tuple[int, int]], str]] = []
-    # Put idle/equip first, then blink/sleep so the eye blinks naturally!
+    # Group simultaneous animations per sprite so multi-sprite items (e.g. dragon + wings!) animate together!
+    idle_by_sp: dict[str, list[tuple[tuple[int, int], str]]] = {}
     idle_anims_sorted = sorted(
         idle_anims,
         key=lambda a: (0 if "idle" in a["name"].lower() or "equip" in a["name"].lower() else 1 if "blink" in a["name"].lower() else 2),
@@ -695,31 +824,49 @@ def render_renderer_gif(
         if lbl in ("YES", "NO", "TRUE", "FALSE", "DEFAULT", ""):
             lbl = "IDLE"
         reps = 2 if len(a["frames"]) == 1 and len(idle_anims_sorted) > 1 else 1
+        bucket = idle_by_sp.setdefault(a["sprite"], [])
         for _ in range(reps):
             for fxy in a["frames"]:
-                idle_seq.append(({a["sprite"]: fxy}, f"IDLE · {lbl}" if lbl not in ("IDLE", "EQUIP") else lbl))
+                bucket.append((fxy, f"IDLE · {lbl}" if lbl not in ("IDLE", "EQUIP") else lbl))
 
     def render_idle(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
         phase = f_idx / max(1, total)
-        ov, sub = idle_seq[f_idx % len(idle_seq)] if idle_seq else ({}, "IDLE")
-        im = _compose_layers_onto_tile(primary_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale)
+        ov: dict[str, tuple[int, int]] = {}
+        sub = "IDLE"
+        for spn, seq in idle_by_sp.items():
+            fxy, s_lbl = seq[f_idx % len(seq)]
+            ov[spn] = fxy
+            if sub == "IDLE" and s_lbl != "IDLE":
+                sub = s_lbl
+        im = _compose_layers_onto_tile(
+            primary_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, fallback_img=fallback_img
+        )
         return im, sub
 
     stages.append({"label": "IDLE", "accent": (160, 225, 255, 230), "render": render_idle})
 
     # -------- STAGE 2: MOVE / JUMP / DANCE (when present) --------
     if move_anims:
-        move_seq: list[tuple[dict[str, tuple[int, int]], str]] = []
+        move_by_sp: dict[str, list[tuple[tuple[int, int], str]]] = {}
         for a in move_anims:
             lbl = (a["play_on_state"].split(".")[-1] or a["name"].replace("a_", "")).upper()[:14]
             for fxy in a["frames"]:
-                move_seq.append(({a["sprite"]: fxy}, lbl))
+                move_by_sp.setdefault(a["sprite"], []).append((fxy, lbl))
 
         def render_move(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
             phase = f_idx / max(1, total)
-            ov, sub = move_seq[f_idx % len(move_seq)]
-            im = _compose_layers_onto_tile(primary_layers, sprites, grab, ov, pulse_sprites, phase, "MOVE", pw, ph, scale)
-            # Gentle vertical bob on jump/fly/dance so movement feels alive
+            ov: dict[str, tuple[int, int]] = {}
+            sub = "MOVE"
+            # Keep idle-looping companion sprites (like flying dragon) animating while wings flap!
+            for spn, seq in idle_by_sp.items():
+                ov[spn] = seq[f_idx % len(seq)][0]
+            for spn, seq in move_by_sp.items():
+                fxy, s_lbl = seq[f_idx % len(seq)]
+                ov[spn] = fxy
+                sub = s_lbl
+            im = _compose_layers_onto_tile(
+                primary_layers, sprites, grab, ov, pulse_sprites, phase, "MOVE", pw, ph, scale, fallback_img=fallback_img
+            )
             bob = int(round(math.sin(phase * math.tau) * 5))
             shifted = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
             shifted.alpha_composite(im, (0, max(-10, min(10, bob))))
@@ -729,19 +876,22 @@ def render_renderer_gif(
 
     # -------- STAGE 3: PUNCH / ACTION + PUNCH VFX (when present) --------
     if punch_anims or punch_ps:
-        punch_seq: list[dict[str, tuple[int, int]]] = []
+        punch_by_sp: dict[str, list[tuple[int, int]]] = {}
         for a in punch_anims:
             for fxy in a["frames"]:
-                punch_seq.append({a["sprite"]: fxy})
+                punch_by_sp.setdefault(a["sprite"], []).append(fxy)
 
         def render_punch(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
             phase = f_idx / max(1, total)
-            ov = punch_seq[f_idx % len(punch_seq)] if punch_seq else {}
+            ov: dict[str, tuple[int, int]] = {}
+            for spn, seq in idle_by_sp.items():
+                ov[spn] = seq[f_idx % len(seq)][0]
+            for spn, seq in punch_by_sp.items():
+                ov[spn] = seq[f_idx % len(seq)]
             tile = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-            # Place item slightly left-of-center when firing a beam/projectile to the right
             item_box_w = int(pw * 0.65) if punch_ps else pw
             item_img = _compose_layers_onto_tile(
-                primary_layers, sprites, grab, ov, pulse_sprites, phase, "PUNCH", item_box_w, ph, scale
+                primary_layers, sprites, grab, ov, pulse_sprites, phase, "PUNCH", item_box_w, ph, scale, fallback_img=fallback_img
             )
             tile.alpha_composite(item_img, (0, 0))
 
@@ -860,7 +1010,8 @@ def render_renderer_gif(
         stages.append({"label": "BREAK / HIT FX", "accent": (251, 113, 133, 235), "render": render_break})
 
     # Only produce a GIF if we actually have animation or multiple stages (> 1 visual state/effect)
-    has_anim_frames = len(idle_seq) > 1 or bool(move_anims) or bool(punch_anims) or bool(punch_ps) or bool(vfx_ps) or bool(break_ps) or bool(pulse_sprites)
+    has_idle_multi = any(len(seq) > 1 for seq in idle_by_sp.values())
+    has_anim_frames = has_idle_multi or bool(move_anims) or bool(punch_anims) or bool(punch_ps) or bool(vfx_ps) or bool(break_ps) or bool(pulse_sprites)
     if not has_anim_frames:
         return None
 
@@ -879,7 +1030,7 @@ def render_standard_item_gif(
     tex = item.get("texture") or ""
     if not tex:
         return None
-    sh = load_sheet(Path(tex).name)
+    sh = load_sheet(tex)
     if sh is None:
         return None
     cs = guess_cell_size(tex, sh.width, sh.height)

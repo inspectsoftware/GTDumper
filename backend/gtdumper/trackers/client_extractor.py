@@ -294,6 +294,10 @@ def diff_extracted_baselines(
             if entry.get("localization_diff"):
                 ld = entry["localization_diff"]
                 summary = f"Localization updated: +{len(ld['added'])} new keys, {len(ld['changed'])} modified, -{len(ld['removed'])} removed"
+            elif entry.get("chat_filter_diff"):
+                cf = entry["chat_filter_diff"]
+                cat = "ChatFilter"
+                summary = f"Chat filter updated: +{cf['added_count']} added, -{cf['removed_count']} removed words"
             elif entry.get("semantic_diff"):
                 summary = f"{len(entry['semantic_diff'])} config key(s) changed in {Path(rel).name}"
             if (
@@ -303,7 +307,7 @@ def diff_extracted_baselines(
                     rel,
                     "MODIFIED",
                     summary,
-                    entry.get("localization_diff") or {"yaml_changes": entry.get("semantic_diff") or []},
+                    entry.get("chat_filter_diff") or entry.get("localization_diff") or {"yaml_changes": entry.get("semantic_diff") or []},
                     entry.get("unified_diff") or "",
                 )
                 is not None
@@ -320,24 +324,31 @@ def diff_extracted_baselines(
             "payload": {"bucket_id": new_bucket, "models": ", ".join(uniq_models[:15])},
         })
 
-    # 3. Full Sprite Sheet Diff across ALL `game/*.rttex` sheets!
-    old_game = old_dir / "game"
-    new_game = new_dir / "game"
+    # 3. Full Sprite Sheet Diff across `game/`, `game/pets/`, and Store Banners (`interface/large/`)!
+    sheet_roots = [
+        ("game", "*.rttex", "cache/game"),
+        ("game/pets", "*.rttex", "cache/game/pets"),
+        ("interface/large/store_buttons", "*.rttex", "cache/interface/large/store_buttons"),
+        ("interface/large", "*buybanner*.rttex", "cache/interface/large"),
+    ]
     new_sprites: list[dict[str, Any]] = []
     sheets_diffed = 0
-    if old_game.is_dir() and new_game.is_dir():
-        for np_ in sorted(new_game.glob("*.rttex")):
+    for sub_dir, pattern, cache_prefix in sheet_roots:
+        od_s = old_dir / sub_dir
+        nd_s = new_dir / sub_dir
+        if not (od_s.is_dir() and nd_s.is_dir()):
+            continue
+        for np_ in sorted(nd_s.glob(pattern)):
             if sheets_diffed >= MAX_SPRITE_SHEETS_TO_DIFF:
                 break
-            op_ = old_game / np_.name
+            op_ = od_s / np_.name
             if not op_.exists():
-                # Brand new sheet added in client build!
                 alerts.append({
                     "severity": "LEAK",
                     "category": "PRE_RELEASE_SHEET",
-                    "title": f"New Sprite Sheet in Client Build {new_bucket}: {np_.name}",
-                    "summary": f"Extracted build {new_bucket} added brand-new sprite sheet `{np_.name}` ({np_.stat().st_size:,} bytes)!",
-                    "payload": {"bucket_id": new_bucket, "asset_path": f"cache/game/{np_.name}", "content_length": np_.stat().st_size},
+                    "title": f"New Sheet in Client Build {new_bucket}: {np_.name}",
+                    "summary": f"Extracted build {new_bucket} added brand-new sheet `{sub_dir}/{np_.name}` ({np_.stat().st_size:,} bytes)!",
+                    "payload": {"bucket_id": new_bucket, "asset_path": f"{cache_prefix}/{np_.name}", "content_length": np_.stat().st_size},
                 })
                 continue
             if op_.stat().st_size == np_.stat().st_size and sha256_file(op_) == sha256_file(np_):
@@ -358,15 +369,40 @@ def diff_extracted_baselines(
             except Exception as exc:
                 log.warning("sprite diff failed for %s: %s", np_.name, exc)
 
-    unreleased = [s for s in new_sprites if s["classification"] == "UNRELEASED_PRE_RELEASE"]
+    # 4. Audio / SFX Leak Diff (`audio/*.wav`, `audio/*.ogg`)
+    old_audio = old_dir / "audio"
+    new_audio = new_dir / "audio"
+    added_audio: list[dict[str, Any]] = []
+    if old_audio.is_dir() and new_audio.is_dir():
+        old_names = {p.name.lower() for p in old_audio.rglob("*") if p.is_file()}
+        for ap in sorted(new_audio.rglob("*")):
+            if ap.is_file() and ap.suffix.lower() in (".wav", ".ogg", ".mp3") and ap.name.lower() not in old_names:
+                added_audio.append({
+                    "name": ap.name,
+                    "rel_path": f"audio/{ap.relative_to(new_audio).as_posix()}",
+                    "size": ap.stat().st_size,
+                })
+        if added_audio:
+            names_preview = ", ".join(a["name"] for a in added_audio[:8])
+            alerts.append({
+                "severity": "LEAK",
+                "category": "AUDIO_LEAK",
+                "title": f"{len(added_audio)} New Sound Effect(s) Leaked in Build {new_bucket}",
+                "summary": f"Added audio files: {names_preview}" + (f" (+{len(added_audio) - 8} more)" if len(added_audio) > 8 else ""),
+                "payload": {"bucket_id": new_bucket, "files": added_audio[:15]},
+            })
+
+    unreleased = [s for s in new_sprites if s["classification"] in ("UNRELEASED_PRE_RELEASE", "STORE_BANNER_LEAK")]
     if unreleased:
         sheets_str = ", ".join(sorted({s["sheet_name"] for s in unreleased}))
+        banner_cnt = sum(1 for s in unreleased if s["classification"] == "STORE_BANNER_LEAK")
+        label = "Store Banner / Unreleased Sprite(s)" if banner_cnt else "Unreleased Sprite(s)"
         alerts.append({
             "severity": "LEAK",
             "category": "PRE_RELEASE_ITEM",
-            "title": f"{len(unreleased)} Unreleased Sprite(s) in Client Build {new_bucket}!",
-            "summary": f"Full client diff ({old_bucket} -> {new_bucket}) uncovered {len(unreleased)} new unmapped sprites across {sheets_str}.",
-            "payload": {"bucket_id": new_bucket, "count": len(unreleased), "sheets": sheets_str},
+            "title": f"{len(unreleased)} {label} in Client Build {new_bucket}!",
+            "summary": f"Full client diff ({old_bucket} -> {new_bucket}) uncovered {len(unreleased)} new leak(s) across {sheets_str}.",
+            "payload": {"bucket_id": new_bucket, "count": len(unreleased), "sheets": sheets_str, "store_banners": banner_cnt},
         })
 
     return {

@@ -19,6 +19,7 @@ from ..db import Database
 
 # Ordered (pattern, human label) rules scanned against item lore / Localization / Hints
 OBTAIN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"sponsored\s+by\s+\S+|completing\s+all\s+epic\s+quests", re.I), "Sponsored / Epic Quest Item"),
     (re.compile(r"royal\s+grow\s*pass", re.I), "Royal Grow Pass"),
     (re.compile(r"grow\s*pass", re.I), "Grow Pass"),
     (re.compile(r"subscriber(?:'s)?\s+item|(?:monthly|annual|yearly)\s+subscriber|subscription", re.I), "Subscriber Item"),
@@ -91,6 +92,7 @@ HIGH_PRIORITY_GAMEDATA_PATHS = (
     "DungeonLeaderboardRewards.yaml",
     "iapFallbacks.json",
     "Localization.xml",
+    "file.db",
     "SpecialAbilitiesAndBuffs.xml",
     "BattlePets.xml",
     "WeatherTypes.yaml",
@@ -149,6 +151,13 @@ def infer_price(
         return {
             "price": f"{m_exp.group(1).strip()} (from item lore)",
             "source": "exact_lore",
+        }
+
+    # 1b. Sponsored / Epic Quest items (e.g. iCZE's Cryvern, Slayer7's Nevermore)
+    if "Sponsored / Epic Quest Item" in methods_set:
+        return {
+            "price": "Epic Quest Reward / Store Promo (Sponsored · exact price server-side)",
+            "source": "server_side",
         }
 
     # 2. Exact IAP SKU prices from interface/iapFallbacks.json
@@ -239,7 +248,7 @@ def infer_price(
         }
 
     # 7. Spliceable or free in-game gameplay/event reward
-    if int(item.get("recipe_0") or 0) and int(item.get("recipe_1") or 0):
+    if any(m.startswith("Splice ") for m in methods) or (int(item.get("recipe_0") or 0) and int(item.get("recipe_1") or 0)):
         return {"price": "Free (Spliceable)", "source": "free_gameplay"}
 
     gameplay_keywords = (
@@ -281,9 +290,14 @@ def infer_how_to_obtain(
     methods: list[str] = []
     notes: list[str] = []
 
-    # 1. Splice recipe (v23)
+    # 1. Splice recipe (v23 stores splice recipes on the paired Seed item `id + 1`!)
     r0 = int(item.get("recipe_0") or 0)
     r1 = int(item.get("recipe_1") or 0)
+    if not (r0 and r1) and not item.get("is_seed") and int(item.get("id") or 0) >= 0:
+        seed_it = db.get_item(int(item["id"]) + 1)
+        if seed_it and seed_it.get("is_seed"):
+            r0 = int(seed_it.get("recipe_0") or 0)
+            r1 = int(seed_it.get("recipe_1") or 0)
     if r0 and r1:
         i0 = db.get_item(r0)
         i1 = db.get_item(r1)
@@ -555,7 +569,13 @@ def score_event(ev: dict[str, Any]) -> dict[str, Any]:
         return {"priority": "P0", "should_ping": False, "reason": "handled via sprite batch priority ping"}
 
     if cat == "PRE_RELEASE_SHEET":
-        return {"priority": "P0", "should_ping": True, "reason": "brand-new sprite sheet on CDN"}
+        return {"priority": "P0", "should_ping": True, "reason": "brand-new sprite/store sheet on CDN"}
+
+    if cat == "AUDIO_LEAK":
+        return {"priority": "P1", "should_ping": True, "reason": "new leaked sound effects in client audio/"}
+
+    if cat == "TRADE_UNLOCK":
+        return {"priority": "P1", "should_ping": True, "reason": "high-tier item trade-lock unlock alert"}
 
     if cat == "CDN_BUCKET" and sev == "LEAK":
         return {"priority": "P0", "should_ping": True, "reason": "unannounced staging CDN bucket"}

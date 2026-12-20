@@ -13,12 +13,21 @@ from typing import Any
 from aiohttp import WSMsgType, web
 from PIL import Image
 
+from ..alerts.intelligence_tools import (
+    build_feature_dossiers,
+    build_item_lifecycle,
+    build_splice_tree,
+    scan_trade_lock_calendar,
+)
+from ..alerts.priority_sorter import infer_how_to_obtain, infer_release_status
 from ..alerts.webhooks import send_discord_webhook
 from ..parsers.binary_diff import analyze_binary_bytes, diff_binaries
 from ..parsers.gamedata import diff_gamedata_dirs
+from ..parsers.item_animator import parse_item_renderer_full, render_renderer_gif, render_standard_item_gif
 from ..parsers.items_dat import diff_items_dat, parse_items_dat_bytes
 from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
 from ..parsers.sprite_diff import diff_rttex_sheets, scan_unmapped_sprites
+from ..parsers.visual_studio import render_player_chart_png
 from ..trackers.scheduler import IntelligenceHub
 
 # Lightweight LRU-style sheet cache (sheet_path + mtime -> decoded PIL Image)
@@ -40,6 +49,14 @@ def _load_decoded_sheet(path: Path) -> Image.Image:
 def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
     cfg = hub.config
     db = hub.db
+
+    def _require_admin(request: web.Request) -> None:
+        """Protect mutating admin routes on public cloud deployments when INGEST_KEY is configured."""
+        if not cfg.ingest_key:
+            return
+        expected = f"Bearer {cfg.ingest_key}".encode()
+        if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), expected):
+            raise web.HTTPForbidden(text="Read-only public dashboard (admin Bearer token required)")
 
     async def api_ingest_items_dat(request: web.Request) -> web.Response:
         expected = f"Bearer {cfg.ingest_key}".encode()
@@ -109,16 +126,19 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
             hub.ws_clients.discard(ws)
         return ws
 
-    # ---------------- Manual Scan Actions ----------------
+    # ---------------- Manual Scan Actions (admin-guarded on public cloud) ----------------
     async def api_sync_local(request: web.Request) -> web.Response:
+        _require_admin(request)
         res = await hub.run_local_sync()
         return web.json_response(res)
 
     async def api_poll_telemetry(request: web.Request) -> web.Response:
+        _require_admin(request)
         res = await hub.run_telemetry_poll()
         return web.json_response(res)
 
     async def api_hunt_cdn(request: web.Request) -> web.Response:
+        _require_admin(request)
         body: dict[str, Any] = {}
         try:
             body = await request.json()
@@ -133,12 +153,14 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         return web.json_response(res)
 
     async def api_full_scan(request: web.Request) -> web.Response:
+        _require_admin(request)
         loc = await hub.run_local_sync()
         tel = await hub.run_telemetry_poll()
         cdn = await hub.run_cdn_hunt()
         return web.json_response({"local": loc, "telemetry": tel, "cdn": cdn})
 
     async def api_extract_client(request: web.Request) -> web.Response:
+        _require_admin(request)
         body: dict[str, Any] = {}
         try:
             body = await request.json()
@@ -201,7 +223,68 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
             "item": item,
             "recipe_items": recipe_items,
             "renderer_info": renderer_info,
+            "obtain": infer_how_to_obtain(item, db, hub.local.gamedata_snapshot),
+            "release_status": infer_release_status(item),
+            "lifecycle": build_item_lifecycle(db, item),
         })
+
+    async def api_item_recipe(request: web.Request) -> web.Response:
+        iid = int(request.match_info["id"])
+        res = await asyncio.to_thread(build_splice_tree, db, iid)
+        if not res.get("ok"):
+            raise web.HTTPNotFound(text="Item not found")
+        return web.json_response(res)
+
+    async def api_item_animate_gif(request: web.Request) -> web.Response:
+        iid = int(request.match_info["id"])
+        item = db.get_item(iid)
+        if not item:
+            raise web.HTTPNotFound(text="Item not found")
+
+        def _load_sh(ref: str) -> Image.Image | None:
+            p = hub.local.resolve_sheet_path(ref)
+            return _load_decoded_sheet(p) if p else None
+
+        rfile = item.get("renderer_file") or ""
+        if rfile:
+            clean = Path(rfile).name
+            if not clean.lower().endswith(".xml"):
+                clean += ".xml"
+            gt = hub.local.effective_gt_dir()
+            rpath = None
+            cdn_hits = sorted((cfg.snapshots_dir / "cdn").glob(f"*/cache/GameData/ItemRenderers/{clean}"), key=lambda p: p.stat().st_mtime, reverse=True) if (cfg.snapshots_dir / "cdn").exists() else []
+            if gt:
+                for sub in (gt / "cache/GameData/ItemRenderers" / clean, gt / "GameData/ItemRenderers" / clean):
+                    if sub.is_file():
+                        rpath = sub
+                        break
+            if rpath is None and cdn_hits:
+                rpath = cdn_hits[0]
+            if rpath:
+                rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
+                gif_res = await asyncio.to_thread(render_renderer_gif, rdata, _load_sh, 4, item.get("name", ""), item)
+                if gif_res:
+                    return web.Response(body=gif_res[0], content_type="image/gif", headers={"Cache-Control": "public, max-age=3600"})
+
+        std = await asyncio.to_thread(render_standard_item_gif, item, _load_sh, 4)
+        if std:
+            return web.Response(body=std[0], content_type="image/gif", headers={"Cache-Control": "public, max-age=3600"})
+        raise web.HTTPNotFound(text="No animation available for this item")
+
+    async def api_unlocks(request: web.Request) -> web.Response:
+        days = min(max(int(request.query.get("days", "180")), 7), 365)
+        cal = await asyncio.to_thread(scan_trade_lock_calendar, db, None, days, 7)
+        return web.json_response({"unlocks": cal, "count": len(cal)})
+
+    async def api_dossiers(request: web.Request) -> web.Response:
+        limit = min(max(int(request.query.get("limit", "12")), 1), 30)
+        dos = await asyncio.to_thread(build_feature_dossiers, db, hub.local.gamedata_snapshot, limit)
+        return web.json_response({"dossiers": dos, "count": len(dos)})
+
+    async def api_telemetry_chart(request: web.Request) -> web.Response:
+        hist = db.list_telemetry_history(limit=120)
+        png = await asyncio.to_thread(render_player_chart_png, hist, db.get_latest_telemetry())
+        return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "public, max-age=60"})
 
     async def api_item_icon(request: web.Request) -> web.Response:
         iid = int(request.match_info["id"])
@@ -425,6 +508,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         return web.json_response({"old": old_rep, "new": new_rep, "diff": diff})
 
     async def api_diff_gamedata_paths(request: web.Request) -> web.Response:
+        _require_admin(request)
         body = await request.json()
         old_p = Path(body.get("old_dir", ""))
         new_p = Path(body.get("new_dir", ""))
@@ -449,15 +533,23 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
             "custom_cdn_buckets": [],
         }
         defaults.update(saved)
-        return web.json_response({"settings": defaults, "scan_status": hub.scan_status})
+        # Never expose webhook secrets or internal Discord message maps to unauthenticated public web visitors
+        if cfg.ingest_key:
+            defaults["discord_webhook_url"] = "***" if defaults.get("discord_webhook_url") else ""
+            defaults["generic_webhook_url"] = "***" if defaults.get("generic_webhook_url") else ""
+            for priv_k in ("leak_msg_map", "live_status_msg", "trade_unlock_notified", "optin_roles"):
+                defaults.pop(priv_k, None)
+        return web.json_response({"settings": defaults, "scan_status": hub.scan_status, "read_only": bool(cfg.ingest_key)})
 
     async def api_set_settings(request: web.Request) -> web.Response:
+        _require_admin(request)
         body = await request.json()
         for k, v in body.items():
             db.set_setting(k, v)
         return await api_get_settings(request)
 
     async def api_test_webhook(request: web.Request) -> web.Response:
+        _require_admin(request)
         body = await request.json()
         url = body.get("discord_webhook_url") or db.get_setting("discord_webhook_url", "")
         test_evt = {
@@ -518,8 +610,13 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
     app.router.add_get("/api/prerelease", api_prerelease)
     app.router.add_get("/api/items", api_items)
     app.router.add_get("/api/items/{id:\\d+}", api_item_detail)
+    app.router.add_get("/api/items/{id:\\d+}/recipe", api_item_recipe)
     app.router.add_get("/api/items/{id:\\d+}/icon.png", api_item_icon)
+    app.router.add_get("/api/items/{id:\\d+}/animate.gif", api_item_animate_gif)
     app.router.add_get("/api/item-diffs", api_item_diffs)
+    app.router.add_get("/api/unlocks", api_unlocks)
+    app.router.add_get("/api/dossiers", api_dossiers)
+    app.router.add_get("/api/telemetry/chart.png", api_telemetry_chart)
 
     app.router.add_get("/api/sprites/sheets", api_sprite_sheets)
     app.router.add_get("/api/sprites/sheet/{name}.png", api_sprite_sheet_png)

@@ -111,7 +111,11 @@ def diff_rttex_sheets(
     old_img, old_info = decode_rttex_bytes(old_bytes)
     new_img, new_info = decode_rttex_bytes(new_bytes)
 
-    cs = cell_size or guess_cell_size(sheet_name, new_img.width, new_img.height)
+    sheet_low = Path(sheet_name).name.lower()
+    is_store_banner = "store_buttons" in sheet_low or "buybanner" in sheet_low
+    cs = cell_size or (256 if is_store_banner else guess_cell_size(sheet_name, new_img.width, new_img.height))
+    if is_store_banner and scale > 1:
+        scale = 1
     max_w = max(old_img.width, new_img.width)
     max_h = max(old_img.height, new_img.height)
 
@@ -134,6 +138,7 @@ def diff_rttex_sheets(
     changes: list[SpriteCellChange] = []
     counts = {
         "UNRELEASED_PRE_RELEASE": 0,
+        "STORE_BANNER_LEAK": 0,
         "NEW_SPRITE": 0,
         "MODIFIED_SPRITE": 0,
         "REMOVED_SPRITE": 0,
@@ -166,7 +171,9 @@ def diff_rttex_sheets(
                 for it in linked
             ]
 
-            if old_vis == 0 and new_vis > 0:
+            if is_store_banner and new_vis > 0:
+                cls = "STORE_BANNER_LEAK"
+            elif old_vis == 0 and new_vis > 0:
                 if not matched_dicts or all(m["is_null"] for m in matched_dicts):
                     cls = "UNRELEASED_PRE_RELEASE"
                 else:

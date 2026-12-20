@@ -25,6 +25,7 @@ import aiohttp
 from ..config import Config
 from ..db import Database
 from ..parsers.gamedata import (
+    diff_chat_filter_dbs,
     diff_text_unified,
     diff_yaml_objects,
     parse_localization_xml,
@@ -62,6 +63,9 @@ SPRITE_SERIES: list[tuple[str, int, int]] = [
     ("cache/game/player_chestitem{n}.rttex", 3, 7),
     ("cache/game/particles{n}.rttex", 10, 15),
     ("cache/game/particles_large{n}.rttex", 17, 22),
+    # Store IAP pack buttons & shop buy banners (leaks upcoming bundles/passes/Immortal sales!)
+    ("cache/interface/large/store_buttons/store_buttons{n}.rttex", 38, 52),
+    ("cache/interface/large/gui_shop_buybanner{n}.rttex", 3, 10),
 ]
 
 # High-value GameData & interface files watched directly on CDN
@@ -76,6 +80,7 @@ GAMEDATA_WATCHLIST: list[str] = [
     "cache/GameData/Configs/SeedDiary.yaml",
     "cache/GameData/Configs/WeatherTypes.yaml",
     "cache/GameData/Localization/Localization.xml",
+    "cache/GameData/Localization/file.db",
     "cache/GameData/SpecialAbilitiesAndBuffs/SpecialAbilitiesAndBuffs.xml",
     "cache/GameData/BattlePets/BattlePets.xml",
     "cache/interface/iapFallbacks.json",
@@ -203,6 +208,16 @@ def _collect_local_high_sheet_paths(config: Config, items_bundle: ItemsDatBundle
         if cg.exists():
             for p in cg.glob("*.rttex"):
                 paths.add(f"cache/game/{p.name}")
+            if (cg / "pets").exists():
+                for p in (cg / "pets").glob("*.rttex"):
+                    paths.add(f"cache/game/pets/{p.name}")
+        # Include store buttons & buy banners from cache/interface/large
+        for sub_rel in ("interface/large/store_buttons", "interface/large"):
+            for base_sub in (gt / "cache" / sub_rel, gt / sub_rel):
+                if base_sub.exists():
+                    for p in base_sub.glob("*.rttex"):
+                        if "store_buttons" in p.name.lower() or "buybanner" in p.name.lower():
+                            paths.add(f"cache/{sub_rel}/{p.name}")
         # Also include top-numbered local game sheets + N+1
         gdir = gt / "game"
         if gdir.exists():
@@ -404,6 +419,37 @@ async def scan_bucket_assets_and_diff(
                         new_sprite_diffs.extend(inserted)
                 except Exception:
                     pass
+            elif apath.lower().endswith("file.db") and baseline_bytes is not None:
+                # SQLite Chat Filter word-by-word diff!
+                tmp_old = config.snapshots_dir / "cdn" / "_tmp_old_file.db"
+                tmp_old.write_bytes(baseline_bytes)
+                try:
+                    cf_diff = diff_chat_filter_dbs(tmp_old, cached_file)
+                except Exception:
+                    cf_diff = None
+                finally:
+                    tmp_old.unlink(missing_ok=True)
+                if cf_diff and (cf_diff["added_count"] or cf_diff["removed_count"]):
+                    cat = "ChatFilter"
+                    summary = f"Chat filter updated: +{cf_diff['added_count']} added, -{cf_diff['removed_count']} removed words"
+                    gd_id = db.record_gamedata_diff(
+                        source=f"cdn:{bucket_id}",
+                        category=cat,
+                        asset_path=apath,
+                        change_type="MODIFIED",
+                        summary=summary,
+                        semantic=cf_diff,
+                        unified_diff=cf_diff["unified_diff"],
+                    )
+                    if gd_id is not None:
+                        new_gamedata_diffs.append({
+                            "id": gd_id,
+                            "bucket_id": bucket_id,
+                            "category": cat,
+                            "asset_path": apath,
+                            "summary": summary,
+                            "semantic": cf_diff,
+                        })
             elif not apath.endswith(".rttex") and baseline_bytes is not None:
                 # Semantic GameData diff!
                 old_txt = baseline_bytes.decode("utf-8", errors="replace")

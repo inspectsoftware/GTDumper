@@ -409,6 +409,40 @@ def diff_text_unified(old_text: str, new_text: str, filename: str, max_lines: in
     return "\n".join(lines)
 
 
+def diff_chat_filter_dbs(old_db: Path, new_db: Path, max_words: int = 120) -> dict[str, Any]:
+    """Compare two Growtopia `Localization/file.db` SQLite chat filter databases word-by-word."""
+    def _load(p: Path) -> dict[tuple[str, str], str]:
+        con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        try:
+            rows = con.execute('SELECT word, locale, categories FROM "words"').fetchall()
+            return {(str(w), str(loc)): str(cat or "") for w, loc, cat in rows}
+        finally:
+            con.close()
+
+    old_w = _load(old_db)
+    new_w = _load(new_db)
+    added = sorted((w, loc, new_w[(w, loc)]) for (w, loc) in new_w if (w, loc) not in old_w)
+    removed = sorted((w, loc, old_w[(w, loc)]) for (w, loc) in old_w if (w, loc) not in new_w)
+
+    lines: list[str] = [f"# Chat Filter DB Diff (+{len(added)} added / -{len(removed)} removed)"]
+    for w, loc, cat in added[:max_words]:
+        lines.append(f"+ [{loc}] {w}  ({cat})")
+    if len(added) > max_words:
+        lines.append(f"+ ... ({len(added) - max_words} more added)")
+    for w, loc, cat in removed[:max_words]:
+        lines.append(f"- [{loc}] {w}  ({cat})")
+    if len(removed) > max_words:
+        lines.append(f"- ... ({len(removed) - max_words} more removed)")
+
+    return {
+        "added_count": len(added),
+        "removed_count": len(removed),
+        "added": [{"word": w, "locale": loc, "category": cat} for w, loc, cat in added[:80]],
+        "removed": [{"word": w, "locale": loc, "category": cat} for w, loc, cat in removed[:80]],
+        "unified_diff": "\n".join(lines),
+    }
+
+
 def diff_gamedata_dirs(old_dir: Path, new_dir: Path) -> dict[str, Any]:
     """Compare two GameData directories and produce both file-level and semantic diffs."""
     old_files = {p.relative_to(old_dir).as_posix(): p for p in old_dir.rglob("*") if p.is_file()}
@@ -447,6 +481,13 @@ def diff_gamedata_dirs(old_dir: Path, new_dir: Path) -> dict[str, Any]:
                     n_cfg = parse_yaml_config(np_)
                     mod["semantic_diff"] = diff_yaml_objects(o_cfg["data"], n_cfg["data"])
                     mod["unified_diff"] = diff_text_unified(o_cfg["raw"], n_cfg["raw"], rel)
+                elif ext == ".db" and rel.lower().endswith("file.db"):
+                    try:
+                        cf_diff = diff_chat_filter_dbs(op, np_)
+                        mod["chat_filter_diff"] = cf_diff
+                        mod["unified_diff"] = cf_diff["unified_diff"]
+                    except Exception:
+                        pass
                 elif ext in (".xml", ".rml", ".rcss", ".json", ".txt", ".glsl", ".hlsl", ".vert", ".frag"):
                     ot = op.read_text(encoding="utf-8", errors="replace")
                     nt = np_.read_text(encoding="utf-8", errors="replace")

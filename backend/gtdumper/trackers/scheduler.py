@@ -11,6 +11,7 @@ from typing import Any
 from aiohttp import web
 
 from ..alerts.discord_bot import DiscordBot
+from ..alerts.intelligence_tools import check_due_unlock_alerts
 from ..alerts.webhooks import send_discord_webhook, send_generic_webhook
 from ..config import Config
 from ..db import Database
@@ -196,23 +197,27 @@ class IntelligenceHub:
                             nsheet,
                         )
 
-                    # Emit consolidated or individual leak alerts for pre-release sprite diffs!
+                    # Emit consolidated or individual leak alerts for pre-release sprite & store banner diffs!
                     unreleased = [
-                        c for c in rep.get("new_sprite_diffs", []) if c["classification"] == "UNRELEASED_PRE_RELEASE"
+                        c for c in rep.get("new_sprite_diffs", [])
+                        if c["classification"] in ("UNRELEASED_PRE_RELEASE", "STORE_BANNER_LEAK")
                     ]
                     other_sprites = [
-                        c for c in rep.get("new_sprite_diffs", []) if c["classification"] != "UNRELEASED_PRE_RELEASE"
+                        c for c in rep.get("new_sprite_diffs", [])
+                        if c["classification"] not in ("UNRELEASED_PRE_RELEASE", "STORE_BANNER_LEAK")
                     ]
                     if unreleased:
                         sample = unreleased[0]
                         img_p = (self.config.renders_dir / sample["side_by_side_png"]) if sample.get("side_by_side_png") else None
                         sheets_str = ", ".join(sorted({c["sheet_name"] for c in unreleased}))
+                        banner_cnt = sum(1 for c in unreleased if c["classification"] == "STORE_BANNER_LEAK")
+                        lbl = "Store Banner / Unreleased Sprite(s)" if banner_cnt else "Unreleased Pre-Release Sprite(s)"
                         await self.emit_event(
                             "LEAK",
                             "PRE_RELEASE_ITEM",
-                            f"{len(unreleased)} Unreleased Pre-Release Sprite(s) Detected!",
-                            f"Detected on CDN bucket {b['bucket_id']} across {sheets_str} (not yet mapped in items.dat!).",
-                            {"bucket_id": b["bucket_id"], "count": len(unreleased), "sheets": sheets_str},
+                            f"{len(unreleased)} {lbl} Detected!",
+                            f"Detected on CDN bucket {b['bucket_id']} across {sheets_str}.",
+                            {"bucket_id": b["bucket_id"], "count": len(unreleased), "sheets": sheets_str, "store_banners": banner_cnt},
                             image_path=img_p,
                         )
                     if other_sprites:
@@ -315,10 +320,32 @@ class IntelligenceHub:
                 interval = int(self.db.get_setting("cdn_hunt_interval_s", self.config.cdn_hunt_interval_s))
                 await asyncio.sleep(max(60, interval))
 
+        async def loop_unlocks() -> None:
+            await asyncio.sleep(15)
+            while self._running:
+                try:
+                    due = await asyncio.to_thread(check_due_unlock_alerts, self.db)
+                    for entry in due:
+                        ms = entry["milestone"]
+                        if ms == "LIVE":
+                            title = f"TRADE-LOCK EXPIRED: {entry['name']} is NOW TRADEABLE!"
+                            summary = f"#{entry['item_id']} {entry['name']} unlocked today ({entry['unlock_date']})."
+                        elif ms == "24H":
+                            title = f"24h Trade Unlock: {entry['name']} unlocks TOMORROW!"
+                            summary = f"#{entry['item_id']} {entry['name']} becomes tradeable on {entry['unlock_date']}."
+                        else:
+                            title = f"7-Day Trade Unlock: {entry['name']} unlocks in 7 days"
+                            summary = f"#{entry['item_id']} {entry['name']} becomes tradeable on {entry['unlock_date']}."
+                        await self.emit_event("UPDATE", "TRADE_UNLOCK", title, summary, entry)
+                except Exception:
+                    pass
+                await asyncio.sleep(900)  # Check every 15 minutes
+
         self._tasks = [
             asyncio.create_task(loop_local()),
             asyncio.create_task(loop_telemetry()),
             asyncio.create_task(loop_cdn()),
+            asyncio.create_task(loop_unlocks()),
         ]
         if self.config.discord_bot_token and self.config.discord_category_id:
             self._tasks.append(asyncio.create_task(DiscordBot(self).run()))
