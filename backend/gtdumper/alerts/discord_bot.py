@@ -14,6 +14,13 @@ import aiohttp
 from PIL import Image
 
 from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
+from .priority_sorter import (
+    infer_how_to_obtain,
+    score_event,
+    score_gamedata_diff,
+    sort_item_release_batch,
+    strip_gt_colors,
+)
 
 if TYPE_CHECKING:
     from ..trackers.scheduler import IntelligenceHub
@@ -66,6 +73,12 @@ COMMANDS: list[dict[str, Any]] = [
         "options": [{"type": STRING, "name": "query", "description": "Item id or part of its name", "required": True}],
     },
     {"name": "buckets", "description": "Known Akamai CDN buckets, live and staging"},
+    {"name": "priority", "description": "Latest high-priority item releases (with how to get), leaks & code diffs"},
+    {
+        "name": "howtoget",
+        "description": "Deduce how to obtain any Growtopia item (recipe, event, pass, store, dungeon)",
+        "options": [{"type": STRING, "name": "query", "description": "Item id or name", "required": True}],
+    },
     {"name": "hunt", "description": "Run a CDN hunt now", "default_member_permissions": MANAGE_GUILD},
     {
         "name": "items-upload",
@@ -246,18 +259,62 @@ class DiscordBot:
         finally:
             beat.cancel()
 
-    async def post(self, channel: str, payload: dict[str, Any], files: Files | None = None) -> None:
-        channel_id = self.channels.get(channel) or self.channels.get(FALLBACK.get(channel, INFO)) or self.channels.get(INFO)
+    async def post_to_id(
+        self,
+        channel_id: str,
+        payload: dict[str, Any],
+        files: Files | None = None,
+        allow_user_ping: str = "",
+    ) -> None:
         if not channel_id:
             return
-        payload.setdefault("allowed_mentions", {"parse": []})
+        if allow_user_ping:
+            payload["allowed_mentions"] = {"users": [allow_user_ping]}
+        else:
+            payload.setdefault("allowed_mentions", {"parse": []})
         try:
             await self.api("POST", f"/channels/{channel_id}/messages", payload, files)
         except DiscordError as exc:
             if exc.status in (400, 413):
-                log.warning("discord rejected a %s message, skipping it: %s", channel, exc)
+                log.warning("discord rejected a message to %s, skipping it: %s", channel_id, exc)
                 return
             raise
+
+    async def post(self, channel: str, payload: dict[str, Any], files: Files | None = None) -> None:
+        channel_id = self.channels.get(channel) or self.channels.get(FALLBACK.get(channel, INFO)) or self.channels.get(INFO)
+        if not channel_id:
+            return
+        await self.post_to_id(channel_id, payload, files)
+
+    def priority_channel_id(self) -> str:
+        return (
+            self.config.discord_priority_channel_id
+            or self.channels.get("priority-alerts")
+            or self.channels.get("priority")
+            or self.channels.get(LEAKS, "")
+        )
+
+    def ping_prefix(self, priority: str) -> str:
+        uid = self.config.discord_ping_user_id
+        mention = f"<@{uid}> " if uid else ""
+        return f"{mention}**[{priority} PRIORITY]** "
+
+    async def post_priority(self, payload: dict[str, Any], files: Files | None = None) -> None:
+        cid = self.priority_channel_id()
+        if not cid:
+            return
+        await self.post_to_id(cid, payload, files, allow_user_ping=self.config.discord_ping_user_id)
+
+    async def crop_item_icon(self, item: dict[str, Any], scale: int = 4) -> bytes | None:
+        tex = item.get("texture") or ""
+        if not tex:
+            return None
+        img = await self.sheet_image(sheet_file_name(tex))
+        if img is None:
+            return None
+        cell = guess_cell_size(tex, img.width, img.height)
+        tx, ty = int(item.get("texture_x") or 0), int(item.get("texture_y") or 0)
+        return await asyncio.to_thread(lambda: image_to_png_bytes(crop_sprite_cell(img, tx, ty, cell_size=cell, scale=scale)))
 
     async def drain(self, table: str, handle: Callable[[list[dict[str, Any]]], Awaitable[None]], batch: int = 100) -> None:
         key = f"discord_cursor_{table}"
@@ -273,6 +330,8 @@ class DiscordBot:
     async def post_events(self, rows: list[dict[str, Any]]) -> None:
         for ev in rows:
             channel = event_channel(ev)
+            files: Files | None = None
+            diff_text = ""
             if channel:
                 payload = json.loads(ev.get("payload_json") or "{}")
                 diff_text = payload.get("diff_text") or ""
@@ -287,6 +346,23 @@ class DiscordBot:
                     if files:
                         embed["image"] = {"url": f"attachment://{files[0][0]}"}
                     await self.post(channel, {"embeds": [embed]}, files)
+
+            # Priority Sorter: ping owner in priority channel for P0/P1 events!
+            scored = score_event(ev)
+            if scored["should_ping"] and self.priority_channel_id():
+                prefix = self.ping_prefix(scored["priority"])
+                if diff_text:
+                    header = f"{prefix}**{ev['title']}**\n{ev['summary'][:260]}\n"
+                    block, truncated = code_block("diff", diff_text, MAX_CONTENT - len(header))
+                    pfiles = [("code_diff.diff", diff_text.encode("utf-8"), "text/plain")] if truncated else None
+                    await self.post_priority({"content": (header + block)[:MAX_CONTENT]}, pfiles)
+                else:
+                    pembed = self.event_embed(ev)
+                    pembed["footer"] = {"text": f"{scored['priority']} · {scored['reason']}"}
+                    if files:
+                        pembed["image"] = {"url": f"attachment://{files[0][0]}"}
+                    await self.post_priority({"content": prefix + ev["title"][:200], "embeds": [pembed]}, files)
+
             self.db.set_setting("discord_cursor_events", ev["id"])
 
     async def event_files(self, ev: dict[str, Any]) -> Files | None:
@@ -323,8 +399,11 @@ class DiscordBot:
         def group_key(r: dict[str, Any]) -> tuple[str, str, str]:
             return r["bucket_id"], r["sheet_name"], r["classification"]
 
+        unreleased_batch: list[dict[str, Any]] = []
         for (bucket, sheet, cls), group in groupby(rows, key=group_key):
             cells = list(group)
+            if cls == UNRELEASED:
+                unreleased_batch.extend(cells)
             for i in range(0, len(cells), 10):
                 chunk = cells[i : i + 10]
                 label = "unreleased" if cls == UNRELEASED else cls.lower().replace("_", " ")
@@ -333,6 +412,18 @@ class DiscordBot:
                 if message:
                     await self.post(SPRITES, *message)
                 self.db.set_setting("discord_cursor_sprite_diffs", chunk[-1]["id"])
+
+        # Send ONE consolidated P0 priority ping with top 6 unreleased sprites attached!
+        if unreleased_batch and self.priority_channel_id():
+            sheets = sorted({c["sheet_name"] for c in unreleased_batch})
+            buckets = sorted({c["bucket_id"] or "local" for c in unreleased_batch})
+            header = (
+                f"{self.ping_prefix('P0')}**{len(unreleased_batch)} Unreleased Pre-Release Sprite(s) Leaked!**\n"
+                f"Sheets: `{', '.join(sheets[:6])}` · Bucket: `{', '.join(buckets[:3])}`"
+            )
+            msg = self.sprite_message(unreleased_batch[:6], header)
+            if msg:
+                await self.post_priority(*msg)
 
     def sprite_message(self, cells: list[dict[str, Any]], header: str) -> tuple[dict[str, Any], Files] | None:
         embeds: list[dict[str, Any]] = []
@@ -357,6 +448,7 @@ class DiscordBot:
         return {"content": header, "embeds": embeds}, files
 
     async def post_gamedata(self, rows: list[dict[str, Any]]) -> None:
+        priority_hits: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for r in rows:
             name = Path(r["asset_path"]).name
             header = f"**{name}** · `{r['source']}` · {r['category'].lower()} · {r['change_type'].lower()}\n{r['summary'][:300]}\n"
@@ -369,7 +461,102 @@ class DiscordBot:
                 if truncated:
                     files = [(f"{Path(name).stem}.diff", diff.encode("utf-8"), "text/plain")]
             await self.post(GAMEDATA, {"content": content[:MAX_CONTENT]}, files)
+            scored = score_gamedata_diff(r)
+            if scored["should_ping"]:
+                priority_hits.append((r, scored))
             self.db.set_setting("discord_cursor_gamedata_diffs", r["id"])
+
+        # Send ONE consolidated priority ping for important GameData/Renderer/IAP/Feature leaks
+        if priority_hits and self.priority_channel_id():
+            top_prio = "P0" if any(s["priority"] == "P0" for _, s in priority_hits) else "P1"
+            lines: list[str] = []
+            embeds: list[dict[str, Any]] = []
+            pfiles: Files = []
+            for r, s in priority_hits[:12]:
+                fname = Path(r["asset_path"]).name
+                lines.append(f"• **[{s['priority']}]** `{fname}` ({r['category']}) — {r['summary'][:140]}")
+                # If new XML renderer, try cropping its primary sprite!
+                if len(pfiles) < 4 and r.get("change_type") == "ADDED" and "Renderers" in r["asset_path"]:
+                    sem = json.loads(r.get("semantic_json") or "{}")
+                    sprites = sem.get("sprites") or []
+                    if sprites and sprites[0].get("file") and "," in str(sprites[0].get("frame", "")):
+                        try:
+                            fx, fy = (int(v.strip()) for v in str(sprites[0]["frame"]).split(",")[:2])
+                            simg = await self.sheet_image(sheet_file_name(sprites[0]["file"]))
+                            if simg is not None:
+                                cell = guess_cell_size(sprites[0]["file"], simg.width, simg.height)
+                                png = await asyncio.to_thread(
+                                    lambda si=simg, x=fx, y=fy, c=cell: image_to_png_bytes(crop_sprite_cell(si, x, y, cell_size=c, scale=4))
+                                )
+                                att = f"rend_{r['id']}.png"
+                                pfiles.append((att, png, "image/png"))
+                                embeds.append({
+                                    "title": f"New {r['category']}: {Path(fname).stem}",
+                                    "description": r["summary"][:300],
+                                    "color": SHADE["LEAK"],
+                                    "image": {"url": f"attachment://{att}"},
+                                })
+                        except Exception:
+                            pass
+
+            summary_embed = {
+                "title": f"Priority GameData / Feature Leaks ({len(priority_hits)})",
+                "description": "\n".join(lines)[:4000],
+                "color": SHADE["LEAK"] if top_prio == "P0" else SHADE["FEATURE"],
+            }
+            await self.post_priority(
+                {
+                    "content": f"{self.ping_prefix(top_prio)}**{len(priority_hits)} Important GameData / Feature Change(s)**",
+                    "embeds": [summary_embed] + embeds[:5],
+                },
+                pfiles or None,
+            )
+
+    async def build_priority_item_release_payload(
+        self,
+        ranked: list[dict[str, Any]],
+        heading: str,
+        include_ping: bool = True,
+    ) -> tuple[dict[str, Any], Files | None]:
+        top_prio = "P0" if any(r["priority"] == "P0" for r in ranked) else "P1"
+        lines: list[str] = []
+        embeds: list[dict[str, Any]] = []
+        files: Files = []
+
+        for entry in ranked[:15]:
+            tag = "LEAKED → RELEASED" if entry["was_previously_leaked"] else (
+                "UN-NULLED" if entry["change_type"] == "UN_NULLED" else entry["change_type"]
+            )
+            reasons = ", ".join(entry["reasons"][:3])
+            obtain_str = entry["obtain"]["summary"]
+            extra_note = f" ({entry['obtain']['notes'][0]})" if entry["obtain"].get("notes") else ""
+            lines.append(
+                f"**#{entry['item_id']} {entry['name']}** `[{entry['priority']} · {tag}]`\n"
+                f"  ↳ How to get: {obtain_str}{extra_note}\n"
+                f"  ↳ Signals: `{reasons}`"
+            )
+
+            # Attach cropped 4x PNG icons for the top 6 most important items!
+            if len(files) < 6 and entry.get("item"):
+                png = await self.crop_item_icon(entry["item"], scale=4)
+                if png:
+                    att = f"rel_{entry['item_id']}.png"
+                    files.append((att, png, "image/png"))
+                    embeds.append({
+                        "title": f"#{entry['item_id']} {entry['name']} ({entry['priority']})",
+                        "description": f"**How to get:** {obtain_str}{extra_note}\n`{reasons}`",
+                        "color": SHADE["LEAK"] if entry["priority"] == "P0" else SHADE["FEATURE"],
+                        "thumbnail": {"url": f"attachment://{att}"},
+                    })
+
+        main_embed = {
+            "title": heading,
+            "description": "\n".join(lines)[:4000],
+            "color": SHADE["LEAK"] if top_prio == "P0" else SHADE["FEATURE"],
+            "footer": {"text": f"Priority Sorter · showing top {min(15, len(ranked))} of {len(ranked)} important items"},
+        }
+        content = (f"{self.ping_prefix(top_prio)}**{heading}**" if include_ping else f"**{heading}**")
+        return {"content": content[:MAX_CONTENT], "embeds": [main_embed] + embeds[:6]}, (files or None)
 
     async def post_items(self, rows: list[dict[str, Any]]) -> None:
         for _, group in groupby(rows, key=lambda r: r["new_snapshot_id"]):
@@ -380,6 +567,17 @@ class DiscordBot:
                 for chunk in chunk_lines(lines, MAX_CONTENT - len(header) - 20):
                     block, _ = code_block("diff", "\n".join(chunk), MAX_CONTENT - len(header))
                     await self.post(channel, {"content": header + block})
+
+            # Priority Sorter: send ONE high-signal release digest with how-to-get + sprites!
+            ranked = sort_item_release_batch(changes, self.db, self.hub.local.gamedata_snapshot)
+            if ranked and self.priority_channel_id():
+                leaked_rel = sum(1 for r in ranked if r["was_previously_leaked"])
+                heading = f"{len(ranked)} Important Item(s) Released" + (
+                    f" ({leaked_rel} previously leaked!)" if leaked_rel else ""
+                )
+                payload, files = await self.build_priority_item_release_payload(ranked, heading, include_ping=True)
+                await self.post_priority(payload, files)
+
             self.db.set_setting("discord_cursor_item_diffs", changes[-1]["id"])
 
     @staticmethod
@@ -445,6 +643,10 @@ class DiscordBot:
             return await self.cmd_item(str(opts["query"]))
         if name == "buckets":
             return self.cmd_buckets(), None
+        if name == "priority":
+            return await self.cmd_priority()
+        if name == "howtoget":
+            return await self.cmd_howtoget(str(opts["query"]))
         if name == "hunt":
             return await self.cmd_hunt(), None
         if name == "items-upload":
@@ -524,7 +726,9 @@ class DiscordBot:
             hint = "" if loaded else " (no items.dat loaded on this instance; use /items-upload)"
             return {"content": f"no item matches `{query}`{hint}"}, None
         it = next((h for h in hits if h["name"].lower() == query.strip().lower() or str(h["id"]) == query.strip()), hits[0])
+        obtain = infer_how_to_obtain(it, self.db, self.hub.local.gamedata_snapshot)
         fields = [
+            {"name": "how to get", "value": obtain["summary"][:1000], "inline": False},
             {"name": "rarity", "value": str(it.get("rarity", "—")), "inline": True},
             {"name": "type", "value": str(it.get("action_name") or it.get("action_type", "—")), "inline": True},
             {"name": "slot", "value": str(it.get("clothing_name") or "—"), "inline": True},
@@ -532,6 +736,8 @@ class DiscordBot:
             {"name": "max", "value": str(it.get("max_amount", "—")), "inline": True},
             {"name": "grow", "value": f"{it.get('grow_time', 0)}s", "inline": True},
         ]
+        if obtain.get("notes"):
+            fields.append({"name": "notes", "value": " · ".join(obtain["notes"])[:1000], "inline": False})
         if it.get("flag_names"):
             fields.append({"name": "flags", "value": ", ".join(it["flag_names"])[:1000], "inline": False})
         others = [h for h in hits if h["id"] != it["id"]][:6]
@@ -565,6 +771,52 @@ class DiscordBot:
         ]
         block, _ = code_block("", "\n".join(lines), MAX_CONTENT)
         return {"content": block}
+
+    async def cmd_priority(self) -> tuple[dict[str, Any], Files | None]:
+        recent_diffs = self.db.list_item_diffs(limit=150)
+        ranked = sort_item_release_batch(recent_diffs, self.db, self.hub.local.gamedata_snapshot)
+        if ranked:
+            return await self.build_priority_item_release_payload(
+                ranked, f"Latest Priority Released Items ({len(ranked)})", include_ping=False
+            )
+        cells = self.db.list_sprite_diffs(classification=UNRELEASED, limit=6)
+        if cells:
+            msg = self.sprite_message(cells, f"Latest {len(cells)} Priority Unreleased Pre-Release Sprite(s)")
+            if msg:
+                return msg
+        return {"content": "No priority item releases or unreleased sprite leaks recorded yet."}, None
+
+    async def cmd_howtoget(self, query: str) -> tuple[dict[str, Any], Files | None]:
+        hits = self.db.query_items(q=query.strip(), limit=8)["items"]
+        if not hits:
+            return {"content": f"no item matches `{query}`"}, None
+        it = next((h for h in hits if h["name"].lower() == query.strip().lower() or str(h["id"]) == query.strip()), hits[0])
+        obtain = infer_how_to_obtain(it, self.db, self.hub.local.gamedata_snapshot)
+        desc = strip_gt_colors(it.get("info") or "")
+        fields = [
+            {"name": "how to obtain", "value": "\n".join(f"• {m}" for m in obtain["methods"])[:1000], "inline": False},
+            {"name": "rarity / tier", "value": f"R{it.get('rarity', 0)} · {it.get('tier_name') or 'Standard'}", "inline": True},
+            {"name": "type", "value": str(it.get("clothing_name") or it.get("action_name") or "—"), "inline": True},
+        ]
+        if it.get("renderer_file"):
+            fields.append({"name": "custom renderer", "value": f"`{it['renderer_file']}`", "inline": True})
+        if it.get("hit_fx_name"):
+            fields.append({"name": "hit fx", "value": f"`{it['hit_fx_name']}` ({it.get('hit_fx_duration_ms', 0)}ms)", "inline": True})
+        if obtain.get("notes"):
+            fields.append({"name": "extra notes", "value": "\n".join(obtain["notes"])[:1000], "inline": False})
+        embed: dict[str, Any] = {
+            "title": f"How to get #{it['id']} {it['name']}",
+            "description": desc[:1000] if desc and desc != "No info." else "",
+            "color": SHADE["LEAK"] if it.get("tier") == "6" else SHADE["FEATURE"],
+            "fields": fields,
+        }
+        files: Files | None = None
+        png = await self.crop_item_icon(it, scale=5)
+        if png:
+            att = f"how_{it['id']}.png"
+            files = [(att, png, "image/png")]
+            embed["thumbnail"] = {"url": f"attachment://{att}"}
+        return {"embeds": [embed]}, files
 
     async def cmd_hunt(self) -> dict[str, Any]:
         result = await self.hub.run_cdn_hunt()

@@ -60,6 +60,8 @@ class Config:
     cdn_concurrency: int = 16
     discord_bot_token: str = field(default_factory=lambda: os.environ.get("DISCORD_BOT_TOKEN", ""))
     discord_category_id: str = field(default_factory=lambda: os.environ.get("DISCORD_CATEGORY_ID", ""))
+    discord_priority_channel_id: str = field(default_factory=lambda: os.environ.get("DISCORD_PRIORITY_CHANNEL_ID", ""))
+    discord_ping_user_id: str = field(default_factory=lambda: os.environ.get("DISCORD_PING_USER_ID", ""))
     discord_poll_interval_s: int = 20
     ingest_key: str = field(default_factory=lambda: os.environ.get("INGEST_KEY", ""))
     push_url: str = field(default_factory=lambda: os.environ.get("PUSH_URL", ""))
