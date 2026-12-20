@@ -219,11 +219,11 @@ def _compose_on_avatar(
     fit = max(1, min(3, (tile_w - 8) // nat_w, (tile_h - 8) // nat_h))
     scaled = stage.resize((nat_w * fit, nat_h * fit), Image.Resampling.NEAREST)
     out = Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
-    # Subtle ground line under feet
+    # Subtle ground line touching exact soles of avatar feet (y = cy - 16 + 31 = cy + 15)
     d = ImageDraw.Draw(out)
-    gy = (tile_h - scaled.height) // 2 + int((cy + 16) * fit)
+    gy = (tile_h - scaled.height) // 2 + int((cy + 15) * fit)
     if 10 < gy < tile_h - 6:
-        d.line([(16, gy), (tile_w - 16, gy)], fill=(64, 82, 110, 90), width=1)
+        d.line([(16, gy), (tile_w - 16, gy)], fill=(64, 82, 110, 95), width=1)
     out.alpha_composite(scaled, ((tile_w - scaled.width) // 2, (tile_h - scaled.height) // 2))
     return out
 
@@ -370,8 +370,7 @@ def render_showitem_sheet_gif(
                     def _r(fi: int, tot: int, pw: int, ph: int) -> tuple[Image.Image, str]:
                         ph_t = fi / max(1, tot)
                         ov = {spn: seq[fi % len(seq)] for spn, seq in idle_by_sp.items()}
-                        bob = int(round(math.sin(ph_t * math.tau)))
-                        im = _compose_on_avatar(base_avatar, vl, sprites, grab, ov, pulse_sprites, ph_t, "IDLE", pw, ph, bob_px=bob)
+                        im = _compose_on_avatar(base_avatar, vl, sprites, grab, ov, pulse_sprites, ph_t, "IDLE", pw, ph, bob_px=0)
                         return im, f"STYLE · {vn}"
                     return _r
                 stages.append({"label": f"STYLE · {vname}", "accent": (160, 225, 255, 235), "render": _mk_var(v_ly, vname)})
@@ -387,8 +386,7 @@ def render_showitem_sheet_gif(
                     def _r(fi: int, tot: int, pw: int, ph: int) -> tuple[Image.Image, str]:
                         ph_t = fi / max(1, tot)
                         ov = {spn: seq[fi % len(seq)] for spn, seq in fsp.items()}
-                        bob = int(round(math.sin(ph_t * math.tau)))
-                        im = _compose_on_avatar(base_avatar, fl, sprites, grab, ov, pulse_sprites, ph_t, "IDLE", pw, ph, bob_px=bob)
+                        im = _compose_on_avatar(base_avatar, fl, sprites, grab, ov, pulse_sprites, ph_t, "IDLE", pw, ph, bob_px=0)
                         return im, f"FORM · {lb}"
                     return _r
                 stages.append({"label": f"FORM · {flbl}", "accent": (160, 225, 255, 235), "render": _mk_form(f_ly, f_by_sp, flbl)})
@@ -400,8 +398,7 @@ def render_showitem_sheet_gif(
                 ph_t = fi / max(1, tot)
                 ov = {spn: seq[fi % len(seq)] for spn, seq in idle_by_sp.items()}
                 if is_wearable and wearable_layers:
-                    bob = int(round(math.sin(ph_t * math.tau)))
-                    im = _compose_on_avatar(base_avatar, base_layers, sprites, grab, ov, pulse_sprites, ph_t, "IDLE", pw, ph, bob_px=bob)
+                    im = _compose_on_avatar(base_avatar, base_layers, sprites, grab, ov, pulse_sprites, ph_t, "IDLE", pw, ph, bob_px=0)
                 else:
                     im = _compose_layers_onto_tile(base_layers, sprites, grab, ov, pulse_sprites, ph_t, "IDLE", pw, ph, 3, fallback_img=raw_cell, locked_bounds=idle_lb)
                 return im, lbl1
@@ -434,10 +431,9 @@ def render_showitem_sheet_gif(
                 ph_t = fi / max(1, tot)
                 ov = {spn: seq[fi % len(seq)] for spn, seq in idle_by_sp.items()}
                 pov = {spn: seq[fi % len(seq)] for spn, seq in pet_seq.items()}
-                bob = int(round(math.sin(ph_t * math.tau)))
                 im = _compose_on_avatar(
                     base_avatar, base_layers, sprites, grab, ov, pulse_sprites, ph_t, "IDLE", pw, ph,
-                    include_pet=True, pet_layers=pet_layers, pet_overrides=pov, bob_px=bob, locked_canvas=(128, 70),
+                    include_pet=True, pet_layers=pet_layers, pet_overrides=pov, bob_px=0, locked_canvas=(128, 70),
                 )
                 return im, "WEARABLE & PET"
             stages.append({"label": "WEARABLE & PET", "accent": (165, 180, 252, 235), "render": _r_combo})
@@ -481,9 +477,11 @@ def render_showitem_sheet_gif(
                     fxy, sl = seq[fi % len(seq)]
                     ov[spn] = fxy
                     sub = sl
-                bob = int(round(math.sin(ph_t * math.tau) * 3))
+                # Keep walking/moving characters planted on the ground; jump/fly arcs lift cleanly UP from ground and land back at 0
+                is_air = any(k in sub.lower() for k in ("jump", "fly", "fall"))
+                hop = -int(round(math.sin(ph_t * math.pi) * 3)) if is_air else 0
                 if is_wearable and wearable_layers:
-                    im = _compose_on_avatar(base_avatar, mv_ly, sprites, grab, ov, pulse_sprites, ph_t, "MOVE", pw, ph, bob_px=bob, locked_canvas=(104, 68))
+                    im = _compose_on_avatar(base_avatar, mv_ly, sprites, grab, ov, pulse_sprites, ph_t, "MOVE", pw, ph, bob_px=hop, locked_canvas=(108, 70))
                 else:
                     im = _compose_layers_onto_tile(mv_ly, sprites, grab, ov, pulse_sprites, ph_t, "MOVE", pw, ph, 3, fallback_img=raw_cell, locked_bounds=mv_lb)
                 return im, f"MOVE · {sub}"
@@ -581,10 +579,9 @@ def render_showitem_sheet_gif(
         if is_wearable:
             def _r_wear_av(fi: int, tot: int, pw: int, ph: int) -> tuple[Image.Image, str]:
                 ph_t = fi / max(1, tot)
-                bob = int(round(math.sin(ph_t * math.tau)))
                 im = _compose_on_avatar(
                     base_avatar, [], {}, lambda _s, _f=None: None, {}, set(), ph_t, "IDLE", pw, ph,
-                    static_wearable=raw_cell or icon_img, clothing_type=clothing_type, bob_px=bob, locked_canvas=(68, 56),
+                    static_wearable=raw_cell or icon_img, clothing_type=clothing_type, bob_px=0, locked_canvas=(68, 56),
                 )
                 return im, "EQUIPPED (AVATAR)"
             stages.append({"label": "EQUIPPED (AVATAR)", "accent": (160, 225, 255, 235), "render": _r_wear_av})

@@ -270,8 +270,8 @@ def render_avatar_tryon_gif(
         outline=(48, 62, 84, 195),
         width=1,
     )
-    # Subtle ground horizon inside studio box
-    ground_y = vy + int((origin_y + 16) * stage_scale)
+    # Subtle ground horizon touching exact soles of avatar feet (origin_y - 16 + 31 = origin_y + 15)
+    ground_y = vy + int((origin_y + 15) * stage_scale)
     dbg.line([(vx + 10, ground_y), (vx + view_w - 10, ground_y)], fill=(70, 90, 120, 95), width=2)
 
     # Equipped item list below stage
@@ -292,7 +292,7 @@ def render_avatar_tryon_gif(
     gif_frames: list[Image.Image] = []
     for f_idx in range(num_frames):
         phase = f_idx / max(1, num_frames)
-        bob_y = int(round(math.sin(phase * math.tau) * 1.5))
+        bob_y = 0
 
         # Collect all drawables: (z_order, img, dest_x, dest_y) in native pixels
         drawables: list[tuple[int, Image.Image, int, int]] = []
