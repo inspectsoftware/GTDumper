@@ -151,7 +151,10 @@ class IntelligenceHub:
             tel = self.db.get_latest_telemetry()
             live_bucket = (tel or {}).get("stores", {}).get("windows", {}).get("cdn_bucket", "")
             saved_extra = self.db.get_setting("custom_cdn_buckets", [])
-            merged_extra = list(dict.fromkeys((extra_ids or []) + (saved_extra if isinstance(saved_extra, list) else [])))
+            known_buckets = [b["bucket_id"] for b in self.db.list_cdn_buckets()[:4]]
+            merged_extra = list(
+                dict.fromkeys((extra_ids or []) + (saved_extra if isinstance(saved_extra, list) else []) + known_buckets)
+            )
 
             hunt = await hunt_cdn_buckets(
                 self.config,
@@ -240,6 +243,9 @@ class IntelligenceHub:
                 buckets_for_extract = [b["bucket_id"] for b in hunt.get("discovered", [])]
                 if live_bucket and live_bucket not in buckets_for_extract:
                     buckets_for_extract.insert(0, live_bucket)
+                for b in self.db.list_cdn_buckets()[:3]:
+                    if b["bucket_id"] not in buckets_for_extract:
+                        buckets_for_extract.append(b["bucket_id"])
                 if buckets_for_extract:
                     asyncio.create_task(self.run_client_extract_batch(buckets_for_extract))
 

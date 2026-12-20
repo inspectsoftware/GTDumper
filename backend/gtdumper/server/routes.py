@@ -138,6 +138,17 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         cdn = await hub.run_cdn_hunt()
         return web.json_response({"local": loc, "telemetry": tel, "cdn": cdn})
 
+    async def api_extract_client(request: web.Request) -> web.Response:
+        body: dict[str, Any] = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        bid = str(body.get("bucket_id") or "").strip()
+        buckets = [bid] if bid else [b["bucket_id"] for b in db.list_cdn_buckets()[:2]]
+        res = await hub.run_client_extract_batch(buckets)
+        return web.json_response({"results": res})
+
     # ---------------- Pre-Release Leak Radar ----------------
     async def api_prerelease(request: web.Request) -> web.Response:
         buckets = db.list_cdn_buckets()
@@ -502,6 +513,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
     app.router.add_post("/api/actions/poll-telemetry", api_poll_telemetry)
     app.router.add_post("/api/actions/hunt-cdn", api_hunt_cdn)
     app.router.add_post("/api/actions/full-scan", api_full_scan)
+    app.router.add_post("/api/actions/extract-client", api_extract_client)
 
     app.router.add_get("/api/prerelease", api_prerelease)
     app.router.add_get("/api/items", api_items)

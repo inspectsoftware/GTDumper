@@ -24,6 +24,7 @@ from .trackers.scheduler import IntelligenceHub
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     cfg = Config(host=args.host, port=args.port)
     if args.gt_dir:
         cfg.gt_dir = Path(args.gt_dir)
