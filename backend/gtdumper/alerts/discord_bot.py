@@ -274,11 +274,19 @@ class DiscordBot:
         for ev in rows:
             channel = event_channel(ev)
             if channel:
-                files = await self.event_files(ev)
-                embed = self.event_embed(ev)
-                if files:
-                    embed["image"] = {"url": f"attachment://{files[0][0]}"}
-                await self.post(channel, {"embeds": [embed]}, files)
+                payload = json.loads(ev.get("payload_json") or "{}")
+                diff_text = payload.get("diff_text") or ""
+                if diff_text and channel == CODE:
+                    header = f"**{ev['title']}**\n{ev['summary'][:300]}\n"
+                    block, truncated = code_block("diff", diff_text, MAX_CONTENT - len(header))
+                    files = [("code_diff.diff", diff_text.encode("utf-8"), "text/plain")] if truncated else None
+                    await self.post(channel, {"content": (header + block)[:MAX_CONTENT]}, files)
+                else:
+                    files = await self.event_files(ev)
+                    embed = self.event_embed(ev)
+                    if files:
+                        embed["image"] = {"url": f"attachment://{files[0][0]}"}
+                    await self.post(channel, {"embeds": [embed]}, files)
             self.db.set_setting("discord_cursor_events", ev["id"])
 
     async def event_files(self, ev: dict[str, Any]) -> Files | None:
@@ -450,6 +458,8 @@ class DiscordBot:
         detail = tel.get("detail", {})
         stores = tel.get("stores", {})
         maint = gt1.get("maint_active")
+        ext_snap = self.db.get_latest_snapshot("client_extract")
+        ext_label = ext_snap["label"] if ext_snap else "none"
         embed: dict[str, Any] = {
             "title": "MAINTENANCE" if maint else "servers up",
             "description": (gt1.get("maint_message") or "")[:1000] if maint else "",
@@ -461,6 +471,7 @@ class DiscordBot:
                 {"name": "gateway", "value": f"`{gt1.get('server', '—')}:{gt1.get('port', '—')}`", "inline": True},
                 {"name": "betas", "value": ", ".join(b["label"] for b in gt1.get("betas", [])) or "—", "inline": True},
                 {"name": "world of the day", "value": detail.get("wotd_name") or "—", "inline": True},
+                {"name": "extracted build", "value": f"`{ext_label}`", "inline": True},
             ],
         }
         if tel.get("captured_at") or tel.get("created_at"):

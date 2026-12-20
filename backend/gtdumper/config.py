@@ -63,6 +63,9 @@ class Config:
     discord_poll_interval_s: int = 20
     ingest_key: str = field(default_factory=lambda: os.environ.get("INGEST_KEY", ""))
     push_url: str = field(default_factory=lambda: os.environ.get("PUSH_URL", ""))
+    auto_extract_clients: bool = field(
+        default_factory=lambda: os.environ.get("AUTO_EXTRACT_CLIENTS", "").lower() in ("1", "true", "yes")
+    )
 
     @property
     def data_dir(self) -> Path:

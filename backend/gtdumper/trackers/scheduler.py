@@ -15,6 +15,7 @@ from ..alerts.webhooks import send_discord_webhook, send_generic_webhook
 from ..config import Config
 from ..db import Database
 from .cdn_hunter import hunt_cdn_buckets, scan_bucket_assets_and_diff
+from .client_extractor import sync_bucket_client_baseline
 from .local_watcher import LocalGrowtopiaEngine
 from .telemetry import collect_full_telemetry, diff_telemetry
 
@@ -33,9 +34,11 @@ class IntelligenceHub:
             "telemetry_running": False,
             "cdn_hunt_running": False,
             "local_sync_running": False,
+            "client_extract_running": False,
             "last_telemetry_at": 0.0,
             "last_cdn_hunt_at": 0.0,
             "last_local_sync_at": 0.0,
+            "last_client_extract_at": 0.0,
         }
 
     # ---------------- Event Bus & Webhooks ----------------
@@ -231,9 +234,43 @@ class IntelligenceHub:
             self.scan_status["last_cdn_hunt_at"] = time.time()
             result = {"hunt": hunt, "asset_reports": asset_reports}
             await self.broadcast({"type": "cdn_hunt", "data": result})
+
+            # On Railway Pro (AUTO_EXTRACT_CLIENTS=1), extract full client DMG/NSIS baselines asynchronously
+            if self.config.auto_extract_clients and not self.scan_status["client_extract_running"]:
+                buckets_for_extract = [b["bucket_id"] for b in hunt.get("discovered", [])]
+                if live_bucket and live_bucket not in buckets_for_extract:
+                    buckets_for_extract.insert(0, live_bucket)
+                if buckets_for_extract:
+                    asyncio.create_task(self.run_client_extract_batch(buckets_for_extract))
+
             return result
         finally:
             self.scan_status["cdn_hunt_running"] = False
+
+    async def run_client_extract_batch(self, bucket_ids: list[str]) -> list[dict[str, Any]]:
+        if self.scan_status["client_extract_running"]:
+            return []
+        self.scan_status["client_extract_running"] = True
+        results: list[dict[str, Any]] = []
+        try:
+            for bid in bucket_ids:
+                res = await sync_bucket_client_baseline(
+                    self.config,
+                    self.db,
+                    bid,
+                    items_bundle=self.local.items_bundle,
+                )
+                results.append(res)
+                if res.get("ok") and not res.get("skipped"):
+                    self.scan_status["last_client_extract_at"] = time.time()
+                    await self.run_local_sync()
+                    for a in res.get("alerts") or []:
+                        await self.emit_event(
+                            a["severity"], a["category"], a["title"], a["summary"], a.get("payload")
+                        )
+            return results
+        finally:
+            self.scan_status["client_extract_running"] = False
 
     # ---------------- Background Loops ----------------
     async def start_background_monitors(self) -> None:

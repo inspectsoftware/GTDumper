@@ -21,6 +21,7 @@ from ..parsers.binary_diff import analyze_binary_file
 from ..parsers.gamedata import scan_gamedata_root, sha256_file
 from ..parsers.items_dat import ItemsDatBundle, diff_items_dat, parse_items_dat
 from ..parsers.tribute import diff_player_tribute, parse_player_tribute
+from .client_extractor import latest_extracted_baseline
 
 
 class LocalGrowtopiaEngine:
@@ -35,8 +36,13 @@ class LocalGrowtopiaEngine:
         self._last_tribute_sha: str = ""
         self._last_exe_sha: str = ""
 
+    def effective_gt_dir(self) -> Path | None:
+        if self.config.gt_dir and self.config.gt_dir.exists():
+            return self.config.gt_dir
+        return latest_extracted_baseline(self.config)
+
     def resolve_sheet_path(self, sheet_name: str, prefer_cdn: bool = True) -> Path | None:
-        """Resolve the freshest `.rttex` sheet across downloaded CDN buckets, local `cache/game`, and `game/`."""
+        """Resolve the freshest `.rttex` sheet across downloaded CDN buckets, local/extracted `cache/game`, and `game/`."""
         clean = Path(sheet_name).name
         if prefer_cdn:
             cdn_root = self.config.snapshots_dir / "cdn"
@@ -48,25 +54,27 @@ class LocalGrowtopiaEngine:
                 )
                 if candidates:
                     return candidates[0]
-        if self.config.gt_dir:
+        gt = self.effective_gt_dir()
+        if gt:
             for sub in (
-                self.config.gt_dir / "cache" / "game" / clean,
-                self.config.gt_dir / "game" / clean,
-                self.config.gt_dir / "cache" / "interface" / "large" / clean,
-                self.config.gt_dir / "interface" / "large" / clean,
-                self.config.gt_dir / "interface" / clean,
+                gt / "cache" / "game" / clean,
+                gt / "game" / clean,
+                gt / "cache" / "interface" / "large" / clean,
+                gt / "interface" / "large" / clean,
+                gt / "interface" / clean,
             ):
                 if sub.exists():
                     return sub
         return None
 
     def list_available_sheets(self) -> list[dict[str, Any]]:
-        """List all known `.rttex` sprite sheets (local + CDN) with metadata."""
+        """List all known `.rttex` sprite sheets (local/extracted + CDN) with metadata."""
         sheets: dict[str, dict[str, Any]] = {}
-        if self.config.gt_dir:
+        gt = self.effective_gt_dir()
+        if gt:
             for origin, folder in (
-                ("base", self.config.gt_dir / "game"),
-                ("local_cache", self.config.gt_dir / "cache" / "game"),
+                ("base", gt / "game"),
+                ("local_cache", gt / "cache" / "game"),
             ):
                 if not folder.exists():
                     continue
@@ -191,9 +199,9 @@ class LocalGrowtopiaEngine:
             self.db.upsert_items_bundle(self.items_bundle)
 
     def sync_local(self) -> dict[str, Any]:
-        """Ingest or refresh local Growtopia installation; returns list of generated alerts."""
+        """Ingest or refresh local Growtopia installation (or extracted CDN client baseline)."""
         alerts: list[dict[str, Any]] = []
-        gt = self.config.gt_dir
+        gt = self.effective_gt_dir()
         if not gt or not gt.exists():
             self.restore_items_bundle()
             return {"ok": False, "error": "Growtopia installation directory not found", "alerts": alerts}
@@ -201,6 +209,8 @@ class LocalGrowtopiaEngine:
         items_path = gt / "cache" / "items.dat"
         if items_path.exists():
             alerts.extend(self.ingest_items_dat(items_path))
+        else:
+            self.restore_items_bundle()
 
         # 2. player_tribute.dat
         trib_path = gt / "cache" / "player_tribute.dat"

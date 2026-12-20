@@ -32,6 +32,7 @@ from ..parsers.gamedata import (
 )
 from ..parsers.items_dat import ItemsDatBundle
 from ..parsers.sprite_diff import diff_rttex_sheets
+from .client_extractor import latest_extracted_baseline
 
 AKAMAI_BASE = "https://ubistatic-a.akamaihd.net/0098"
 
@@ -169,33 +170,41 @@ async def _download_asset(
     return None
 
 
+def _effective_gt_dir(config: Config) -> Path | None:
+    if config.gt_dir and config.gt_dir.exists():
+        return config.gt_dir
+    return latest_extracted_baseline(config)
+
+
 def _find_local_baseline(config: Config, asset_path: str) -> Path | None:
-    """Resolve the matching baseline file inside local `%LOCALAPPDATA%\\Growtopia` (cache first, then base)."""
-    if not config.gt_dir:
+    """Resolve the matching baseline file inside local Growtopia install or extracted CDN baseline."""
+    gt = _effective_gt_dir(config)
+    if not gt:
         return None
     # asset_path is like `cache/game/tiles_page18.rttex` or `cache/GameData/...`
     rel = asset_path[6:] if asset_path.startswith("cache/") else asset_path
-    for cand in (config.gt_dir / "cache" / rel, config.gt_dir / rel):
+    for cand in (gt / "cache" / rel, gt / rel):
         if cand.exists() and cand.is_file():
             return cand
     return None
 
 
 def _collect_local_high_sheet_paths(config: Config, items_bundle: ItemsDatBundle | None) -> list[str]:
-    """Build exact probe list combining series probes, local cache/game files, and latest textures in items.dat."""
+    """Build exact probe list combining series probes, local/extracted cache/game files, and latest textures in items.dat."""
     paths: set[str] = set()
     for tpl, start, end in SPRITE_SERIES:
         for n in range(start, end + 1):
             paths.add(tpl.format(n=n))
 
+    gt = _effective_gt_dir(config)
     # Always include everything currently in local cache/game (recently updated sheets!)
-    if config.gt_dir:
-        cg = config.gt_dir / "cache" / "game"
+    if gt:
+        cg = gt / "cache" / "game"
         if cg.exists():
             for p in cg.glob("*.rttex"):
                 paths.add(f"cache/game/{p.name}")
         # Also include top-numbered local game sheets + N+1
-        gdir = config.gt_dir / "game"
+        gdir = gt / "game"
         if gdir.exists():
             for p in gdir.glob("tiles_page*.rttex"):
                 paths.add(f"cache/game/{p.name}")
@@ -301,7 +310,7 @@ async def scan_bucket_assets_and_diff(
     bucket_cache_dir.mkdir(parents=True, exist_ok=True)
 
     known_paths = db.known_asset_paths()
-    has_reference = bool(config.gt_dir) or bool(known_paths)
+    has_reference = bool(_effective_gt_dir(config)) or bool(known_paths)
     item_sheets = {Path(it.texture).name for it in items_bundle.items if it.texture} if items_bundle else set()
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
