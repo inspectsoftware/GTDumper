@@ -262,6 +262,9 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
                 rpath = cdn_hits[0]
             if rpath:
                 rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
+                for sp in (rdata.get("sprites") or {}).values():
+                    if sp.get("file"):
+                        await hub.ensure_cdn_sheet(sp["file"])
                 gif_res = await asyncio.to_thread(render_renderer_gif, rdata, _load_sh, 4, item.get("name", ""), item)
                 if gif_res:
                     return web.Response(body=gif_res[0], content_type="image/gif", headers={"Cache-Control": "public, max-age=3600"})

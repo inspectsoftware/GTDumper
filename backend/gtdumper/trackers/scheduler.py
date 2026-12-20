@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 
 from ..alerts.discord_bot import DiscordBot
 from ..alerts.intelligence_tools import check_due_unlock_alerts
@@ -96,6 +96,37 @@ class IntelligenceHub:
             return res
         finally:
             self.scan_status["local_sync_running"] = False
+
+    async def ensure_cdn_sheet(self, sheet_ref: str) -> Path | None:
+        """Resolve a `.rttex` sheet locally or fetch it on-demand from known Akamai CDN buckets (preserving subdirs)."""
+        rel = sheet_ref.strip().replace("\\", "/").lstrip("/")
+        if rel.lower().startswith("cache/"):
+            rel = rel[6:]
+        if not rel.lower().endswith(".rttex"):
+            rel += ".rttex"
+        found = self.local.resolve_sheet_path(rel)
+        if found is not None:
+            return found
+        clean = Path(rel).name
+        cands = list(dict.fromkeys(([f"cache/{rel}"] if "/" in rel else []) + [f"cache/game/{clean}"] + ([f"cache/game/pets/{clean}"] if clean.startswith("p_") else [])))
+        buckets = [b["bucket_id"] for b in self.db.list_cdn_buckets()]
+        if not buckets:
+            return None
+        async with ClientSession(timeout=ClientTimeout(total=20)) as sess:
+            for bid in buckets:
+                for cpath in cands:
+                    url = f"https://ubistatic-a.akamaihd.net/0098/{bid}/{cpath}"
+                    try:
+                        async with sess.get(url, headers={"User-Agent": self.config.user_agent}) as resp:
+                            if resp.status != 200:
+                                continue
+                            target = self.config.snapshots_dir / "cdn" / bid / cpath
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(await resp.read())
+                            return target
+                    except Exception:
+                        continue
+        return None
 
     async def ingest_items_upload(self, data: bytes) -> list[dict[str, Any]]:
         path = self.config.snapshots_dir / "uploads" / "items_upload.dat"
