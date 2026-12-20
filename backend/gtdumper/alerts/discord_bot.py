@@ -393,7 +393,9 @@ class DiscordBot:
                 if sp.get("file") and self.hub.local.resolve_sheet_path(sheet_file_name(sp["file"])) is None:
                     await self.download_sheet(sheet_file_name(sp["file"]))
             try:
-                gif_res = await asyncio.to_thread(render_renderer_gif, rdata, self._sync_load_sheet, scale)
+                gif_res = await asyncio.to_thread(
+                    render_renderer_gif, rdata, self._sync_load_sheet, scale, item.get("name", "")
+                )
                 if gif_res:
                     return gif_res[0], f"item_{item['id']}.gif", "image/gif", effects, gif_res[1]
             except Exception as exc:
@@ -582,7 +584,9 @@ class DiscordBot:
                         try:
                             rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
                             eff = summarize_item_effects(None, rdata)
-                            gif_res = await asyncio.to_thread(render_renderer_gif, rdata, self._sync_load_sheet, 4)
+                            gif_res = await asyncio.to_thread(
+                                render_renderer_gif, rdata, self._sync_load_sheet, 4, Path(fname).stem
+                            )
                             if gif_res:
                                 att = f"rend_{r['id']}.gif"
                                 pfiles.append((att, gif_res[0], "image/gif"))
@@ -991,7 +995,7 @@ class DiscordBot:
         if rpath:
             rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
             eff = summarize_item_effects(None, rdata)
-            gif_res = await asyncio.to_thread(render_renderer_gif, rdata, self._sync_load_sheet, 5)
+            gif_res = await asyncio.to_thread(render_renderer_gif, rdata, self._sync_load_sheet, 5, rpath.stem)
             embed = {
                 "title": f"Renderer Leak: {rpath.stem}" + (f" ({gif_res[1]}f GIF)" if gif_res else ""),
                 "description": "**Status:** `LEAK ONLY (Pre-Release)` · **Projected:** TBA (XML renderer)\n\n" + eff["summary"][:1000],

@@ -1,18 +1,21 @@
-"""Growtopia Item Effects Extractor & Animated Pixel-Art GIF Renderer.
+"""Growtopia Multi-Stage Item Effects Extractor & Sorted Showcase GIF Animator (v2).
 
-Parses Growtopia `ItemRenderers/*.xml` files (sprites, `<SpriteAnimation>` frame lists,
-`<RenderRules>` mirrored layers such as wings/front+back cars, `<ParticleSystems>` punch,
-jump, tile-break & aura effects, and `<RenderOptions>`) plus `items.dat` animation/FX
-fields to:
-1. Produce a clean, human-readable **Item Effects** summary (punch beams, jump trails,
-   tile-break explosions, mounts/vehicles, hit FX, sounds, animation states).
-2. Render a crisp, nearest-neighbor looping **animated `.gif`** showcasing the item's
-   real animation cycles & particle effects for Discord!
+Parses all 345+ Growtopia `ItemRenderers/*.xml` schemas accurately:
+- Square & non-square `textureSize` (`"32"`, `"64"`, `"64,32"`, `"128,128"`)
+- `<SpriteAnimation>`, `<SpriteCurveAnimation>`, and `<SpriteSinPulseAnimation>`
+- `<RenderRules>` layer ordering, per-layer `offset`, `flip`, `scale`, `onState` filtering,
+  and `<ParticleSystemUpdate name="..."/>` stage bindings (`OnPunchStart`, `OnPunchUpdate`,
+  `AddClothingParticles`, `OnDamagedTile`, `OnDestroyedTile`, `OnKilled`)
+- Renders **all animation stages, punch VFX, passive/aura/trail VFX, and hit/break effects**
+  sorted cleanly into labeled panels inside **ONE single synchronized looping GIF**, branded
+  with the `Growtopia Uncovered` watermark.
 """
 
 from __future__ import annotations
 
 import io
+import math
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
@@ -21,56 +24,178 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .rttex import crop_sprite_cell, guess_cell_size
-from .watermark import apply_watermark
+from .watermark import (
+    WATERMARK_INVITE,
+    WATERMARK_TITLE,
+    _load_font,
+    _make_diagonal_stamp,
+    _text_size,
+    apply_watermark,
+)
 
 STAGE_LABELS: dict[str, str] = {
     "OnPunchStart": "Punch FX",
+    "OnPunchBegin": "Punch FX",
     "OnPunchUpdate": "Punch Hold FX",
     "OnPunchEnd": "Punch End FX",
+    "OnDamagedTile": "Tile-Hit FX",
     "OnDestroyedTile": "Tile-Break FX",
     "AddClothingParticles": "Wearable Particle FX",
+    "Update": "Passive Aura / Trail FX",
     "OnEquip": "Equip FX",
     "OnJump": "Jump FX",
-    "OnDeath": "Death FX",
+    "OnKilled": "Death FX",
+    "OnRespawned": "Respawn FX",
     "OnMove": "Move Trail FX",
 }
 
+# Back-to-front visual layering order for Growtopia RenderRules
+LAYER_ORDER: dict[str, int] = {
+    "RenderBehind": 10,
+    "RenderBackpack": 20,
+    "RenderBackHandItem": 30,
+    "RenderShoes": 40,
+    "RenderPants": 45,
+    "RenderChestItem": 50,
+    "RenderShirt": 52,
+    "RenderNeck": 55,
+    "RenderMask": 58,
+    "RenderHair": 60,
+    "RenderHat": 65,
+    "RenderHandItem": 70,
+    "RenderFrontpack": 80,
+    "RenderPet": 85,
+    "RenderInFront": 90,
+}
 
-def _parse_pair(text: str | None, default: tuple[int, int] = (0, 0)) -> tuple[int, int]:
-    if not text or "," not in text:
+
+def _parse_int_pair(text: str | None, default: tuple[int, int] = (0, 0)) -> tuple[int, int]:
+    if not text:
         return default
-    parts = text.split(",")
+    raw = text.strip().replace("f", "").replace("F", "")
+    if "," in raw:
+        parts = raw.split(",")
+        try:
+            return int(round(float(parts[0].strip()))), int(round(float(parts[1].strip())))
+        except ValueError:
+            return default
     try:
-        return int(float(parts[0].strip())), int(float(parts[1].strip()))
+        v = int(round(float(raw)))
+        return v, v
     except ValueError:
         return default
 
 
-def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
-    """Deep-parse an `ItemRenderer` XML for sprites, animations, render layers, particle FX & options."""
-    raw = xml_path.read_text(encoding="utf-8", errors="replace")
-    root = ET.fromstring(raw)
+def _parse_float_pair(text: str | None, default: tuple[float, float] = (1.0, 1.0)) -> tuple[float, float]:
+    if not text:
+        return default
+    raw = text.strip().replace("f", "").replace("F", "")
+    if "," in raw:
+        parts = raw.split(",")
+        try:
+            return float(parts[0].strip()), float(parts[1].strip())
+        except ValueError:
+            return default
+    try:
+        v = float(raw)
+        return v, v
+    except ValueError:
+        return default
 
-    # 1. Sprites map: name -> {file, size, frame}
+
+def _parse_tex_size(text: str | None) -> tuple[int, int]:
+    w, h = _parse_int_pair(text, (32, 32))
+    return max(8, w), max(8, h)
+
+
+def _crop_rect(sheet: Image.Image, fx: int, fy: int, tw: int, th: int) -> Image.Image:
+    x0 = fx * tw
+    y0 = fy * th
+    x1 = min(x0 + tw, sheet.width)
+    y1 = min(y0 + th, sheet.height)
+    if x0 < 0 or y0 < 0 or x0 >= sheet.width or y0 >= sheet.height or x1 <= x0 or y1 <= y0:
+        return Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+    crop = sheet.crop((x0, y0, x1, y1))
+    if crop.size != (tw, th):
+        out = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        out.paste(crop, (0, 0))
+        return out
+    return crop
+
+
+def _is_non_empty(img: Image.Image, min_pixels: int = 8) -> bool:
+    arr = np.array(img)
+    return int(np.count_nonzero(arr[:, :, 3] > 8)) >= min_pixels
+
+
+def _tint_alpha(img: Image.Image, alpha_mult: float) -> Image.Image:
+    alpha_mult = max(0.0, min(1.0, alpha_mult))
+    if alpha_mult >= 0.99:
+        return img
+    arr = np.array(img).copy()
+    arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * alpha_mult).astype(np.uint8)
+    return Image.fromarray(arr, mode="RGBA")
+
+
+def _safe_float(text: str | None, default: float = 0.0) -> float:
+    if not text:
+        return default
+    try:
+        return float(text.strip().rstrip("fF"))
+    except ValueError:
+        return default
+
+
+_RE_TAG = re.compile(r"<([A-Za-z_][\w:.-]*)(\s+[^>]*?)(/?)>")
+_RE_ATTR = re.compile(r'([A-Za-z_][\w:.-]*)\s*=\s*("[^"]*"|\'[^\']*\')')
+
+
+def _parse_xml_lenient(raw: str) -> ET.Element:
+    try:
+        return ET.fromstring(raw)
+    except ET.ParseError:
+        # Fix duplicate XML attributes that Ubisoft shipped in a few ItemRenderers
+        def dedupe_tag(m: re.Match[str]) -> str:
+            tname, body, slash = m.group(1), m.group(2), m.group(3)
+            seen: dict[str, str] = {}
+            for am in _RE_ATTR.finditer(body):
+                seen[am.group(1)] = am.group(2)
+            attrs = " ".join(f"{k}={v}" for k, v in seen.items())
+            return f"<{tname}" + (f" {attrs}" if attrs else "") + f"{slash}>"
+
+        cleaned = _RE_TAG.sub(dedupe_tag, raw)
+        return ET.fromstring(cleaned)
+
+
+def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
+    """Deep-parse any Growtopia `ItemRenderer` XML across all 345+ variants."""
+    raw = xml_path.read_text(encoding="utf-8", errors="replace")
+    root = _parse_xml_lenient(raw)
+
+    # 1. Sprites map: name -> {file, tw, th, frame}
     sprites: dict[str, dict[str, Any]] = {}
     for sp in root.iter("Sprite"):
         sname = sp.attrib.get("name", "")
         if not sname:
             continue
+        tw, th = _parse_tex_size(sp.attrib.get("textureSize"))
         sprites[sname] = {
             "name": sname,
             "file": sp.attrib.get("fileName", ""),
-            "size": int(sp.attrib.get("textureSize") or 32),
-            "frame": _parse_pair(sp.attrib.get("frame"), (0, 0)),
+            "tw": tw,
+            "th": th,
+            "size": max(tw, th),
+            "frame": _parse_int_pair(sp.attrib.get("frame"), (0, 0)),
         }
 
-    # 2. Animations list
+    # 2. Sprite frame animations & curve/pulse animations
     animations: list[dict[str, Any]] = []
+    pulse_sprites: set[str] = set()
     for anim in root.iter("SpriteAnimation"):
-        frames = [_parse_pair(f.text, (0, 0)) for f in anim.findall("Frame") if f.text and "," in f.text]
+        frames = [_parse_int_pair(f.text, (0, 0)) for f in anim.findall("Frame") if f.text and "," in f.text]
         if not frames:
             continue
-        anim_time = int(float(anim.attrib.get("animTime") or 600))
+        anim_time = int(_safe_float(anim.attrib.get("animTime"), 600.0))
         animations.append({
             "name": anim.attrib.get("name", ""),
             "sprite": anim.attrib.get("sprite", ""),
@@ -79,6 +204,11 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
             "is_loop": anim.attrib.get("isLoop", "true").lower() == "true",
             "frames": frames,
         })
+    for tag in ("SpriteCurveAnimation", "SpriteSinPulseAnimation"):
+        for ca in root.iter(tag):
+            sp_ref = ca.attrib.get("sprite", "")
+            if sp_ref:
+                pulse_sprites.add(sp_ref)
 
     # 3. RenderOptions
     render_options: dict[str, str] = {}
@@ -88,12 +218,48 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
             if k:
                 render_options[k] = (s.text or "").strip()
 
-    # 4. ParticleSystems
+    # 4. Collect RenderRules: SpriteRender layers + ParticleSystemUpdate stage bindings!
+    render_layers: list[dict[str, Any]] = []
+    ps_stage_from_rules: dict[str, tuple[str, str]] = {}
+    rr = root.find("RenderRules")
+    if rr is not None:
+        for rule in rr:
+            rtag = rule.tag
+            for psu in rule.iter("ParticleSystemUpdate"):
+                ps_name = psu.attrib.get("name", "")
+                if ps_name:
+                    on_st = psu.attrib.get("onState") or psu.attrib.get("onAction") or ""
+                    ps_stage_from_rules.setdefault(ps_name, (rtag, on_st))
+            for sr in rule.iter("SpriteRender"):
+                sname = sr.attrib.get("name", "")
+                if not sname or sname not in sprites:
+                    continue
+                fx, fy = _parse_int_pair(sr.attrib.get("flip"), (0, 0))
+                ox, oy = _parse_int_pair(sr.attrib.get("offset"), (0, 0))
+                sx, sy = _parse_float_pair(sr.attrib.get("scale"), (1.0, 1.0))
+                render_layers.append({
+                    "rule": rtag,
+                    "order": LAYER_ORDER.get(rtag, 50),
+                    "sprite": sname,
+                    "offset": (ox, oy),
+                    "flip_x": fx != 0,
+                    "flip_y": fy != 0,
+                    "scale": (max(0.25, min(2.5, sx)), max(0.25, min(2.5, sy))),
+                    "on_state": sr.attrib.get("onState", ""),
+                    "alignment": sr.attrib.get("alignment", ""),
+                })
+    render_layers.sort(key=lambda ly: ly["order"])
+
+    # 5. ParticleSystems (enriched with RenderRules stage triggers!)
     particles: list[dict[str, Any]] = []
     for ps in root.iter("ParticleSystem"):
         pname = ps.attrib.get("name", "")
         stage = ps.attrib.get("updateStage", "")
         state = ps.attrib.get("updateState", "")
+        if not stage and pname in ps_stage_from_rules:
+            stage, rule_state = ps_stage_from_rules[pname]
+            if not state:
+                state = rule_state
         secondary = ps.attrib.get("secondary", "")
         p_sets: dict[str, str] = {}
         e_sets: dict[str, str] = {}
@@ -116,28 +282,10 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
             "is_beam": p_sets.get("isBeamParticle", "").lower() == "true",
             "blending": p_sets.get("blendingMode", ""),
             "use_gravity": p_sets.get("useGravity", "").lower() == "true",
-            "offset": _parse_pair(e_sets.get("offset"), (0, 0)),
+            "rot_rate": _safe_float(p_sets.get("initialRotationRate"), 0.0),
+            "offset": _parse_int_pair(e_sets.get("offset"), (0, 0)),
             "count": e_sets.get("particlesPerEmission", "1"),
         })
-
-    # 5. RenderRules (captures sprite layers, offsets, and flip="1,0" for mirrored wings!)
-    render_layers: list[dict[str, Any]] = []
-    rr = root.find("RenderRules")
-    if rr is not None:
-        for rule in rr:
-            for sr in rule.iter("SpriteRender"):
-                sname = sr.attrib.get("name", "")
-                if not sname:
-                    continue
-                fx, fy = _parse_pair(sr.attrib.get("flip"), (0, 0))
-                ox, oy = _parse_pair(sr.attrib.get("offset"), (0, 0))
-                render_layers.append({
-                    "rule": rule.tag,
-                    "sprite": sname,
-                    "offset": (ox, oy),
-                    "flip_x": fx != 0,
-                    "flip_y": fy != 0,
-                })
 
     # 6. StateMachines
     states: list[str] = []
@@ -149,6 +297,7 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
         "filename": xml_path.name,
         "sprites": sprites,
         "animations": animations,
+        "pulse_sprites": sorted(pulse_sprites),
         "render_options": render_options,
         "particles": particles,
         "render_layers": render_layers,
@@ -199,13 +348,15 @@ def summarize_item_effects(
         if opts.get("IgnoreDefaultDestroyedTileEffect", "").lower() == "true":
             effects.append("**Custom Tile-Break Effect**")
             tags.append("Break FX")
+        if renderer_data.get("pulse_sprites"):
+            effects.append(f"**Glow / Pulse Animation:** {len(renderer_data['pulse_sprites'])} layer(s)")
+            tags.append("Glow Pulse")
 
-        # Group particle systems cleanly by trigger stage/state
         ps_groups: dict[str, list[str]] = {}
         for ps in renderer_data.get("particles") or []:
             stage = ps.get("stage") or ""
             state = ps.get("state") or ""
-            if state:
+            if state and stage in ("AddClothingParticles", "Update", ""):
                 short_state = state.split(".")[-1]
                 label = f"{short_state} Particle FX"
             else:
@@ -235,32 +386,214 @@ def summarize_item_effects(
     }
 
 
-def _is_non_empty(img: Image.Image, min_pixels: int = 10) -> bool:
-    arr = np.array(img)
-    return int(np.count_nonzero(arr[:, :, 3] > 8)) >= min_pixels
+def _classify_particle(ps: dict[str, Any]) -> str:
+    """Bucket a particle system into PUNCH, BREAK, or VFX."""
+    stage = (ps.get("stage") or "").lower()
+    state = (ps.get("state") or "").lower()
+    name = (ps.get("name") or "").lower()
+    if any(k in stage for k in ("destroyed", "damaged", "killed")) or any(
+        k in name for k in ("break", "destroy", "shrapnel", "explosion", "hit_", "death", "kill")
+    ):
+        return "BREAK"
+    if "punch" in stage or "punch" in state or any(k in name for k in ("punch", "muzzle", "laser", "beam", "slash")):
+        return "PUNCH"
+    return "VFX"
 
 
-def _encode_gif(frames: list[Image.Image], durations_ms: list[int], watermark: bool = True) -> bytes:
-    """Encode a list of RGBA PIL frames onto a crisp dark canvas as an infinite-loop GIF."""
-    if not frames:
-        raise ValueError("No frames to encode")
-    bg_color = (12, 16, 24, 255)
-    prepared: list[Image.Image] = []
-    for fr in frames:
-        if watermark:
-            canvas = apply_watermark(fr, is_gif_frame=True)
-        else:
-            canvas = Image.new("RGBA", fr.size, bg_color)
-            canvas.alpha_composite(fr)
-        prepared.append(canvas.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=255))
+def _layer_matches_mode(layer: dict[str, Any], mode: str) -> bool:
+    """Honor RenderRules `onState` so Idle/Moving/Punch layers don't collide on top of each other."""
+    os_val = (layer.get("on_state") or "").lower()
+    if not os_val:
+        return True
+    if mode == "PUNCH":
+        if any(k in os_val for k in ("punch", "attack", "fire", "action")):
+            return True
+        if any(k in os_val for k in ("idle", "sleep", "punch.no")):
+            return False
+        return True
+    if mode == "MOVE":
+        if any(k in os_val for k in ("move", "moving", "walk", "jump", "fall", "dance", "fly")):
+            return True
+        if "idle" in os_val and "light" not in os_val:
+            return False
+        return True
+    # IDLE / default mode
+    if any(k in os_val for k in ("idle", "equip", "default", "punch.no", "off")):
+        return True
+    if any(k in os_val for k in ("punch.yes", "moving", "jump", "fall", "sleep")):
+        return False
+    return True
+
+
+def _compose_layers_onto_tile(
+    layers: list[dict[str, Any]],
+    sprites: dict[str, dict[str, Any]],
+    grab: Callable[[str, tuple[int, int] | None], Image.Image | None],
+    overrides: dict[str, tuple[int, int]],
+    pulse_sprites: set[str],
+    phase: float,
+    mode: str,
+    tile_w: int,
+    tile_h: int,
+    scale: int,
+) -> Image.Image:
+    """Render an item's RenderRules layers cleanly centered inside a showcase tile."""
+    active = [ly for ly in layers if _layer_matches_mode(ly, mode)]
+    if not active:
+        active = layers[:3]
+
+    # Pre-fetch bitmaps + compute real relative bounding box using actual XML offsets!
+    drawn: list[tuple[Image.Image, int, int]] = []
+    # Check if a sprite appears BOTH unflipped and flipped (true mirrored wing pair)
+    sprite_flips: dict[str, set[bool]] = {}
+    for ly in active:
+        sprite_flips.setdefault(ly["sprite"], set()).add(bool(ly["flip_x"]))
+
+    for ly in active:
+        sname = ly["sprite"]
+        sp_img = grab(sname, overrides.get(sname))
+        if sp_img is None or not _is_non_empty(sp_img, min_pixels=4):
+            continue
+        if ly["flip_x"]:
+            sp_img = sp_img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        if ly["flip_y"]:
+            sp_img = sp_img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+
+        sx, sy = ly.get("scale", (1.0, 1.0))
+        if abs(sx - 1.0) > 0.05 or abs(sy - 1.0) > 0.05:
+            nw = max(4, int(round(sp_img.width * sx)))
+            nh = max(4, int(round(sp_img.height * sy)))
+            sp_img = sp_img.resize((nw, nh), Image.Resampling.NEAREST)
+
+        if sname in pulse_sprites:
+            alpha_p = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(phase * math.tau))
+            sp_img = _tint_alpha(sp_img, alpha_p)
+
+        ox, oy = ly["offset"]
+        # Mirrored wing pair: spread left/right wing halves cleanly around center without shifting other layers (like s_strap!)
+        if len(sprite_flips.get(sname, set())) == 2:
+            ox = (-sp_img.width // 2 + 2) if not ly["flip_x"] else (sp_img.width // 2 - 2)
+        drawn.append((sp_img, ox, oy))
+
+    if not drawn:
+        return Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
+
+    # Compute tight bounding box in native pixels so composition is always perfectly centered
+    min_x = min(ox - im.width // 2 for im, ox, _ in drawn)
+    max_x = max(ox + (im.width - im.width // 2) for im, ox, _ in drawn)
+    min_y = min(oy - im.height // 2 for im, _, oy in drawn)
+    max_y = max(oy + (im.height - im.height // 2) for im, _, oy in drawn)
+
+    bw = max(1, max_x - min_x)
+    bh = max(1, max_y - min_y)
+    comp = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    for im, ox, oy in drawn:
+        px = (ox - im.width // 2) - min_x
+        py = (oy - im.height // 2) - min_y
+        comp.alpha_composite(im, (px, py))
+
+    # Fit cleanly inside tile_w x tile_h using crisp integer nearest-neighbor scaling
+    fit_scale = min(scale, max(1, (tile_w - 16) // bw), max(1, (tile_h - 16) // bh))
+    scaled = comp.resize((bw * fit_scale, bh * fit_scale), Image.Resampling.NEAREST)
+    out = Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
+    out.alpha_composite(scaled, ((tile_w - scaled.width) // 2, (tile_h - scaled.height) // 2))
+    return out
+
+
+def _render_showcase_board_gif(
+    title: str,
+    stages: list[dict[str, Any]],
+    num_frames: int = 12,
+    frame_ms: int = 125,
+) -> bytes:
+    """Assemble sorted stage panels into ONE crisp, dark-obsidian, watermarked looping GIF."""
+    n = len(stages)
+    if n <= 3:
+        cols, rows = n, 1
+    elif n == 4:
+        cols, rows = 2, 2
+    else:
+        cols, rows = 3, 2
+
+    panel_w = 176
+    panel_h = 148
+    label_h = 22
+    cell_w = panel_w
+    cell_h = panel_h + label_h
+    gap = 10
+    pad_x = 14
+    header_h = 34 if title else 12
+    footer_h = 44
+
+    board_w = max(300, pad_x * 2 + cols * cell_w + (cols - 1) * gap)
+    board_h = header_h + rows * cell_h + (rows - 1) * gap + 12 + footer_h
+
+    f_hdr = _load_font(14, bold=True)
+    f_lbl = _load_font(11, bold=True)
+    f_wm_title = _load_font(13, bold=True)
+    f_wm_inv = _load_font(10, bold=False)
+
+    # Pre-render static chrome + subtle diagonal watermark once for speed & zero shimmer!
+    base_bg = Image.new("RGBA", (board_w, board_h), (11, 15, 23, 255))
+    diag = _make_diagonal_stamp(board_w, board_h - footer_h, title_size=14, invite_size=9, alpha=22)
+    base_bg.alpha_composite(diag, (0, 0))
+
+    draw_bg = ImageDraw.Draw(base_bg)
+    if title:
+        tw, th = _text_size(draw_bg, title[:42], f_hdr)
+        draw_bg.text(((board_w - tw) // 2, (header_h - th) // 2 + 1), title[:42], font=f_hdr, fill=(238, 244, 250, 235))
+
+    # Draw subtle panel boxes
+    panel_rects: list[tuple[int, int]] = []
+    for idx in range(n):
+        r = idx // cols
+        c = idx % cols
+        # Center last row if partially filled
+        items_in_row = min(cols, n - r * cols)
+        row_total_w = items_in_row * cell_w + (items_in_row - 1) * gap
+        row_x0 = (board_w - row_total_w) // 2
+        px = row_x0 + c * (cell_w + gap)
+        py = header_h + r * (cell_h + gap)
+        panel_rects.append((px, py))
+        draw_bg.rounded_rectangle(
+            [px, py, px + cell_w, py + cell_h],
+            radius=8,
+            fill=(16, 22, 34, 215),
+            outline=(46, 58, 78, 190),
+            width=1,
+        )
+        draw_bg.line([(px + 8, py + panel_h), (px + cell_w - 8, py + panel_h)], fill=(46, 58, 78, 130), width=1)
+
+    # Clean Growtopia Uncovered footer bar
+    fy = board_h - footer_h
+    draw_bg.rectangle([0, fy, board_w, board_h], fill=(8, 11, 18, 235))
+    draw_bg.line([(12, fy), (board_w - 12, fy)], fill=(255, 255, 255, 34), width=1)
+    wtw, wth = _text_size(draw_bg, WATERMARK_TITLE, f_wm_title)
+    wiw, _ = _text_size(draw_bg, WATERMARK_INVITE, f_wm_inv)
+    draw_bg.text(((board_w - wtw) // 2, fy + 6), WATERMARK_TITLE, font=f_wm_title, fill=(240, 245, 250, 205))
+    draw_bg.text(((board_w - wiw) // 2, fy + 10 + wth), WATERMARK_INVITE, font=f_wm_inv, fill=(180, 205, 225, 180))
+
+    gif_frames: list[Image.Image] = []
+    for f_idx in range(num_frames):
+        frame = base_bg.copy()
+        d = ImageDraw.Draw(frame)
+        for s_idx, st in enumerate(stages):
+            px, py = panel_rects[s_idx]
+            img_frame, sub_label = st["render"](f_idx, num_frames, panel_w, panel_h)
+            frame.alpha_composite(img_frame, (px, py))
+            lbl = sub_label or st["label"]
+            lw, lh = _text_size(d, lbl, f_lbl)
+            accent = st.get("accent", (195, 210, 228, 225))
+            d.text((px + (cell_w - lw) // 2, py + panel_h + (label_h - lh) // 2), lbl, font=f_lbl, fill=accent)
+        gif_frames.append(frame.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=255))
 
     buf = io.BytesIO()
-    prepared[0].save(
+    gif_frames[0].save(
         buf,
         format="GIF",
         save_all=True,
-        append_images=prepared[1:],
-        duration=durations_ms,
+        append_images=gif_frames[1:],
+        duration=[frame_ms] * num_frames,
         loop=0,
         optimize=False,
     )
@@ -270,33 +603,35 @@ def _encode_gif(frames: list[Image.Image], durations_ms: list[int], watermark: b
 def render_renderer_gif(
     renderer_data: dict[str, Any],
     load_sheet: Callable[[str], Image.Image | None],
-    scale: int = 4,
+    scale: int = 3,
+    item_title: str = "",
 ) -> tuple[bytes, int] | None:
-    """Render an animated looping GIF directly from a Growtopia `ItemRenderer` XML.
-
-    Showcases the item's main sprite animations (including mirrored wings / multi-layer
-    render rules) and overlays active punch/jump particle sprites on action frames!
-    Returns `(gif_bytes, frame_count)` or `None` if fewer than 2 distinct frames exist.
-    """
+    """Render a sorted multi-stage showcase GIF covering all item animations, punch VFX, passive VFX & break FX!"""
     sprites = renderer_data.get("sprites") or {}
     animations = renderer_data.get("animations") or []
     render_layers = renderer_data.get("render_layers") or []
     particles = renderer_data.get("particles") or []
+    pulse_sprites = set(renderer_data.get("pulse_sprites") or [])
 
     if not sprites:
         return None
 
-    # Identify the primary body/item sprite(s) referenced in RenderRules (fallback: first sprite)
-    primary_layers = [
-        ly for ly in render_layers if ly["sprite"] in sprites
-    ]
+    primary_layers = [ly for ly in render_layers if ly["sprite"] in sprites]
     if not primary_layers:
         first_name = next(iter(sprites))
-        primary_layers = [{"rule": "Default", "sprite": first_name, "offset": (0, 0), "flip_x": False, "flip_y": False}]
+        primary_layers = [{
+            "rule": "Default",
+            "order": 50,
+            "sprite": first_name,
+            "offset": (0, 0),
+            "flip_x": False,
+            "flip_y": False,
+            "scale": (1.0, 1.0),
+            "on_state": "",
+            "alignment": "",
+        }]
+    primary_names = {ly["sprite"] for ly in primary_layers}
 
-    primary_sprite_names = {ly["sprite"] for ly in primary_layers}
-
-    # Cache loaded sheets locally
     sheet_cache: dict[str, Image.Image | None] = {}
 
     def get_sheet(file_ref: str) -> Image.Image | None:
@@ -312,122 +647,227 @@ def render_renderer_gif(
         sh = get_sheet(sp["file"])
         if sh is None:
             return None
-        cs = sp.get("size") or guess_cell_size(sp["file"], sh.width, sh.height)
         fx, fy = frame_xy if frame_xy is not None else sp["frame"]
-        return crop_sprite_cell(sh, fx, fy, cell_size=cs, scale=1)
+        return _crop_rect(sh, fx, fy, sp["tw"], sp["th"])
 
-    # Collect timeline of (sprite_frame_overrides, particle_overlays, duration_ms, label)
-    timeline: list[tuple[dict[str, tuple[int, int]], list[str], int]] = []
+    # Index animations by sprite name & by category
+    anim_by_sprite: dict[str, list[dict[str, Any]]] = {}
+    for a in animations:
+        anim_by_sprite.setdefault(a["sprite"], []).append(a)
 
-    # Gather animations targeting primary sprites (ordered: Idle -> Blink/Move/Jump/Dance -> Punch)
-    primary_anims = [a for a in animations if a["sprite"] in primary_sprite_names]
-    order_weight = lambda a: (
-        0 if "idle" in a["name"].lower() or "equip" in a["name"].lower()
-        else 1 if any(k in a["name"].lower() for k in ("blink", "walk", "move", "dance", "jump", "fall"))
-        else 2 if "punch" in a["name"].lower()
-        else 3
+    idle_anims = [
+        a for a in animations
+        if a["sprite"] in primary_names
+        and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("idle", "equip", "blink", "sleep"))
+    ]
+    move_anims = [
+        a for a in animations
+        if a["sprite"] in primary_names
+        and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("move", "walk", "jump", "fall", "dance", "fly"))
+    ]
+    punch_anims = [
+        a for a in animations
+        if a["sprite"] in primary_names
+        and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("punch", "attack", "fire", "shoot"))
+    ]
+    # Any other multi-frame primary anims go into idle/move
+    other_primary = [a for a in animations if a["sprite"] in primary_names and a not in idle_anims and a not in move_anims and a not in punch_anims]
+    if not idle_anims and other_primary:
+        idle_anims = other_primary
+
+    # Partition particles cleanly into PUNCH, VFX, and BREAK
+    punch_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "PUNCH"]
+    vfx_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "VFX"]
+    break_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "BREAK"]
+
+    stages: list[dict[str, Any]] = []
+
+    # -------- STAGE 1: IDLE / EQUIP (+ Blink / Glow Pulse) --------
+    idle_seq: list[tuple[dict[str, tuple[int, int]], str]] = []
+    # Put idle/equip first, then blink/sleep so the eye blinks naturally!
+    idle_anims_sorted = sorted(
+        idle_anims,
+        key=lambda a: (0 if "idle" in a["name"].lower() or "equip" in a["name"].lower() else 1 if "blink" in a["name"].lower() else 2),
     )
-    primary_anims.sort(key=order_weight)
+    for a in idle_anims_sorted:
+        raw_st = a["play_on_state"].split(".")[-1] if a["play_on_state"] else a["name"].replace("a_", "")
+        lbl = raw_st.upper()[:14]
+        if lbl in ("YES", "NO", "TRUE", "FALSE", "DEFAULT", ""):
+            lbl = "IDLE"
+        reps = 2 if len(a["frames"]) == 1 and len(idle_anims_sorted) > 1 else 1
+        for _ in range(reps):
+            for fxy in a["frames"]:
+                idle_seq.append(({a["sprite"]: fxy}, f"IDLE · {lbl}" if lbl not in ("IDLE", "EQUIP") else lbl))
 
-    # Identify punch & jump particle sprites so we can showcase them during Punch / Jump states!
-    punch_ps_sprites = [
-        ps["sprite"] for ps in particles
-        if ps.get("sprite") in sprites and ("punch" in (ps.get("stage", "") + ps.get("state", "") + ps.get("name", "")).lower())
-    ]
-    other_ps_sprites = [
-        ps["sprite"] for ps in particles
-        if ps.get("sprite") in sprites and ps["sprite"] not in punch_ps_sprites
-    ]
+    def render_idle(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+        phase = f_idx / max(1, total)
+        ov, sub = idle_seq[f_idx % len(idle_seq)] if idle_seq else ({}, "IDLE")
+        im = _compose_layers_onto_tile(primary_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale)
+        return im, sub
 
-    for anim in primary_anims:
-        frames = anim["frames"]
-        per_frame = max(90, min(450, anim["anim_time_ms"] // max(1, len(frames))))
-        is_punch = "punch" in (anim["name"] + anim["play_on_state"]).lower()
-        is_jump = any(k in (anim["name"] + anim["play_on_state"]).lower() for k in ("jump", "fall", "move", "dance"))
-        fx_list = punch_ps_sprites[:2] if is_punch else (other_ps_sprites[:1] if is_jump else [])
-        for fxy in frames:
-            timeline.append(({anim["sprite"]: fxy}, fx_list, per_frame))
-            if is_punch and fx_list:
-                # Hold a second beat with particle pulse so punch FX is clearly visible!
-                timeline.append(({anim["sprite"]: fxy}, fx_list, per_frame))
+    stages.append({"label": "IDLE", "accent": (160, 225, 255, 230), "render": render_idle})
 
-    # Also showcase any animated secondary/particle sprites (e.g. a_shrapnel or trail animations)
-    if len(timeline) < 3:
-        for anim in animations:
-            if anim["sprite"] not in primary_sprite_names and len(anim["frames"]) > 1:
-                per_frame = max(100, min(350, anim["anim_time_ms"] // len(anim["frames"])))
-                for fxy in anim["frames"]:
-                    timeline.append(({anim["sprite"]: fxy}, [anim["sprite"]], per_frame))
+    # -------- STAGE 2: MOVE / JUMP / DANCE (when present) --------
+    if move_anims:
+        move_seq: list[tuple[dict[str, tuple[int, int]], str]] = []
+        for a in move_anims:
+            lbl = (a["play_on_state"].split(".")[-1] or a["name"].replace("a_", "")).upper()[:14]
+            for fxy in a["frames"]:
+                move_seq.append(({a["sprite"]: fxy}, lbl))
 
-    # If still only 1 frame but we have particle FX sprites, create an Idle -> FX Pulse showcase!
-    if len(timeline) < 2 and (punch_ps_sprites or other_ps_sprites):
-        fx = (punch_ps_sprites or other_ps_sprites)[:2]
-        timeline = [
-            ({}, [], 420),
-            ({}, fx, 260),
-            ({}, fx, 260),
-        ]
+        def render_move(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+            phase = f_idx / max(1, total)
+            ov, sub = move_seq[f_idx % len(move_seq)]
+            im = _compose_layers_onto_tile(primary_layers, sprites, grab, ov, pulse_sprites, phase, "MOVE", pw, ph, scale)
+            # Gentle vertical bob on jump/fly/dance so movement feels alive
+            bob = int(round(math.sin(phase * math.tau) * 5))
+            shifted = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+            shifted.alpha_composite(im, (0, max(-10, min(10, bob))))
+            return shifted, f"MOVE · {sub}"
 
-    if len(timeline) < 2:
+        stages.append({"label": "MOVE / ACTION", "accent": (134, 239, 172, 230), "render": render_move})
+
+    # -------- STAGE 3: PUNCH / ACTION + PUNCH VFX (when present) --------
+    if punch_anims or punch_ps:
+        punch_seq: list[dict[str, tuple[int, int]]] = []
+        for a in punch_anims:
+            for fxy in a["frames"]:
+                punch_seq.append({a["sprite"]: fxy})
+
+        def render_punch(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+            phase = f_idx / max(1, total)
+            ov = punch_seq[f_idx % len(punch_seq)] if punch_seq else {}
+            tile = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+            # Place item slightly left-of-center when firing a beam/projectile to the right
+            item_box_w = int(pw * 0.65) if punch_ps else pw
+            item_img = _compose_layers_onto_tile(
+                primary_layers, sprites, grab, ov, pulse_sprites, phase, "PUNCH", item_box_w, ph, scale
+            )
+            tile.alpha_composite(item_img, (0, 0))
+
+            # Render punch VFX (beams extend right, muzzle flashes rotate/pulse!)
+            pulse_t = (f_idx % 4) / 3.0  # 0.0 -> 1.0 burst cycle
+            for p_i, ps in enumerate(punch_ps[:3]):
+                sp_name = ps["sprite"]
+                p_anims = anim_by_sprite.get(sp_name)
+                fxy = p_anims[0]["frames"][f_idx % len(p_anims[0]["frames"])] if p_anims else None
+                p_img = grab(sp_name, fxy)
+                if p_img is None or not _is_non_empty(p_img, min_pixels=4):
+                    continue
+                if ps.get("is_beam"):
+                    # Extend beam horizontally with smooth alpha fade
+                    beam_len = max(24, int((pw * 0.48) * (0.45 + 0.55 * pulse_t)))
+                    beam_h = min(ph - 24, max(20, p_img.height * 2))
+                    beam = p_img.resize((beam_len, beam_h), Image.Resampling.NEAREST)
+                    beam = _tint_alpha(beam, 0.45 + 0.55 * (1.0 - abs(pulse_t - 0.4)))
+                    bx = min(pw - beam.width - 4, int(pw * 0.46))
+                    by = (ph - beam.height) // 2
+                    tile.alpha_composite(beam, (max(0, bx), max(0, by)))
+                else:
+                    p_sc = p_img.resize((p_img.width * 2, p_img.height * 2), Image.Resampling.NEAREST)
+                    if abs(ps.get("rot_rate", 0)) > 1:
+                        p_sc = p_sc.rotate(-(f_idx * 45) % 360, resample=Image.Resampling.NEAREST, expand=True)
+                    p_sc = _tint_alpha(p_sc, 0.35 + 0.65 * (1.0 - abs(pulse_t - 0.35)))
+                    px = min(pw - p_sc.width - 4, int(pw * 0.44) + p_i * 10)
+                    py = (ph - p_sc.height) // 2
+                    tile.alpha_composite(p_sc, (max(0, px), max(0, py)))
+
+            return tile, "PUNCH FX"
+
+        stages.append({"label": "PUNCH FX", "accent": (253, 186, 116, 235), "render": render_punch})
+
+    # -------- STAGE 4: PASSIVE VFX / AURA / TRAIL PARTICLES (when present) --------
+    if vfx_ps:
+        def render_vfx(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+            tile = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+            cx, cy = pw // 2, ph // 2
+            for idx_p, ps in enumerate(vfx_ps[:4]):
+                sp_name = ps["sprite"]
+                p_anims = anim_by_sprite.get(sp_name)
+                fxy = p_anims[0]["frames"][f_idx % len(p_anims[0]["frames"])] if p_anims else None
+                p_img = grab(sp_name, fxy)
+                if p_img is None or not _is_non_empty(p_img, min_pixels=4):
+                    continue
+                p_sc = p_img.resize((min(96, p_img.width * 2), min(96, p_img.height * 2)), Image.Resampling.NEAREST)
+                # Emit 3 orbiting / drifting particles smoothly across the loop
+                for k in range(3):
+                    t = ((f_idx / max(1, total)) + k / 3.0 + idx_p * 0.17) % 1.0
+                    alpha = math.sin(t * math.pi)
+                    part = _tint_alpha(p_sc, 0.25 + 0.75 * alpha)
+                    if abs(ps.get("rot_rate", 0)) > 1:
+                        part = part.rotate(-int(t * 360), resample=Image.Resampling.NEAREST, expand=True)
+                    ang = (idx_p * 1.4 + k * 2.1 + t * 2.5)
+                    rad = 18 + int(t * 28)
+                    ox = cx + int(math.cos(ang) * rad) - part.width // 2
+                    oy = cy + int(math.sin(ang) * (rad * 0.65)) - part.height // 2
+                    if 0 <= ox <= pw - part.width and 0 <= oy <= ph - part.height:
+                        tile.alpha_composite(part, (ox, oy))
+            return tile, "VFX / TRAIL"
+
+        stages.append({"label": "VFX / TRAIL", "accent": (196, 181, 253, 235), "render": render_vfx})
+
+    # -------- STAGE 5: TILE-HIT / TILE-BREAK / DEATH FX (when present) --------
+    if break_ps:
+        # Resolve secondary trail sprite if any break particle spawns a trail (e.g. ps_explosionTrail)
+        ps_by_name = {ps["name"]: ps for ps in particles}
+        break_sprites: list[tuple[str, bool]] = []
+        for ps in break_ps:
+            break_sprites.append((ps["sprite"], bool(ps.get("use_gravity"))))
+            sec = ps.get("secondary")
+            if sec and sec in ps_by_name and ps_by_name[sec].get("sprite") in sprites:
+                break_sprites.append((ps_by_name[sec]["sprite"], False))
+
+        def render_break(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+            tile = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+            cx, cy = pw // 2, ph // 2 - 4
+            t = (f_idx % total) / max(1, total - 1)  # 0.0 -> 1.0 explosion arc
+
+            # Draw faint target tile outline at center on early frames
+            if t < 0.25:
+                d = ImageDraw.Draw(tile)
+                d.rectangle([cx - 18, cy - 18, cx + 18, cy + 18], outline=(120, 140, 170, int(140 * (1 - t * 4))), width=2)
+
+            # Simulate 6 radial shrapnel/hit particles + secondary smoke trails
+            primary_sp, uses_grav = break_sprites[0]
+            p_anims = anim_by_sprite.get(primary_sp)
+            for k in range(6):
+                fxy = p_anims[0]["frames"][(f_idx + k) % len(p_anims[0]["frames"])] if p_anims else None
+                p_img = grab(primary_sp, fxy)
+                if p_img is None or not _is_non_empty(p_img, min_pixels=4):
+                    continue
+                p_sc = p_img.resize((min(64, p_img.width * 2), min(64, p_img.height * 2)), Image.Resampling.NEAREST)
+                p_sc = p_sc.rotate(int(t * 240 * (1 if k % 2 == 0 else -1)), resample=Image.Resampling.NEAREST, expand=True)
+                p_sc = _tint_alpha(p_sc, max(0.0, 1.0 - max(0.0, (t - 0.65) / 0.35)))
+                ang = (k / 6.0) * math.tau + 0.35
+                dist = 8 + t * 48
+                grav_y = (t * t * 30) if uses_grav else 0
+                px = cx + int(math.cos(ang) * dist) - p_sc.width // 2
+                py = cy + int(math.sin(ang) * dist + grav_y) - p_sc.height // 2
+                if 0 <= px <= pw - p_sc.width and 0 <= py <= ph - p_sc.height:
+                    tile.alpha_composite(p_sc, (px, py))
+
+            # Optional secondary trail/ring sprite
+            if len(break_sprites) > 1:
+                sec_sp = break_sprites[1][0]
+                s_img = grab(sec_sp, None)
+                if s_img is not None and _is_non_empty(s_img, min_pixels=4):
+                    s_sc = s_img.resize((min(72, s_img.width * 2), min(72, s_img.height * 2)), Image.Resampling.NEAREST)
+                    s_sc = _tint_alpha(s_sc, math.sin(t * math.pi) * 0.75)
+                    tile.alpha_composite(s_sc, ((pw - s_sc.width) // 2, (ph - s_sc.height) // 2))
+
+            return tile, "BREAK / HIT FX"
+
+        stages.append({"label": "BREAK / HIT FX", "accent": (251, 113, 133, 235), "render": render_break})
+
+    # Only produce a GIF if we actually have animation or multiple stages (> 1 visual state/effect)
+    has_anim_frames = len(idle_seq) > 1 or bool(move_anims) or bool(punch_anims) or bool(punch_ps) or bool(vfx_ps) or bool(break_ps) or bool(pulse_sprites)
+    if not has_anim_frames:
         return None
 
-    # Determine bounding box canvas size in native pixels
-    max_sp_size = max((sprites[ly["sprite"]]["size"] for ly in primary_layers), default=32)
-    is_dual_wing = len(primary_layers) >= 2 and any(ly["flip_x"] for ly in primary_layers)
-    has_fx = any(fx for _, fx, _ in timeline)
-    base_w = max_sp_size * (2 if is_dual_wing else 1) + (36 if has_fx else 16)
-    base_h = max_sp_size + (20 if has_fx else 16)
-    cx = base_w // 2
-    cy = base_h // 2
-
-    pil_frames: list[Image.Image] = []
-    durations: list[int] = []
-
-    for idx, (overrides, fx_sprites, dur) in enumerate(timeline[:28]):
-        canvas = Image.new("RGBA", (base_w, base_h), (0, 0, 0, 0))
-
-        # 1. Draw primary item layers (honoring flip_x & relative offsets for mirrored wings / car front+back)
-        ref_ox, ref_oy = primary_layers[0]["offset"]
-        for ly in primary_layers:
-            sname = ly["sprite"]
-            fxy = overrides.get(sname)
-            sp_img = grab(sname, fxy)
-            if sp_img is None:
-                continue
-            if ly["flip_x"]:
-                sp_img = sp_img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            if ly["flip_y"]:
-                sp_img = sp_img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-
-            dx = ly["offset"][0] - ref_ox
-            dy = ly["offset"][1] - ref_oy
-            # Spread mirrored wing halves cleanly apart so both wings are clearly visible
-            if is_dual_wing:
-                dx = -sp_img.width // 2 + 2 if not ly["flip_x"] else sp_img.width // 2 - 2
-                dy = 0
-            px = cx - sp_img.width // 2 + dx
-            py = cy - sp_img.height // 2 + dy
-            canvas.alpha_composite(sp_img, (max(0, min(base_w - sp_img.width, px)), max(0, min(base_h - sp_img.height, py))))
-
-        # 2. Overlay active particle / punch / beam effect sprites
-        for f_i, fx_name in enumerate(fx_sprites):
-            fx_img = grab(fx_name, overrides.get(fx_name))
-            if fx_img is None:
-                continue
-            # Slight motion pulse across consecutive frames
-            nudge = 4 if (idx % 2 == 1) else 0
-            fx_x = min(base_w - fx_img.width, cx + (8 + nudge if f_i == 0 else -fx_img.width - 8 - nudge))
-            fx_y = max(0, min(base_h - fx_img.height, cy - fx_img.height // 2))
-            canvas.alpha_composite(fx_img, (max(0, fx_x), fx_y))
-
-        upscaled = canvas.resize((base_w * scale, base_h * scale), Image.Resampling.NEAREST)
-        pil_frames.append(upscaled)
-        durations.append(dur)
-
-    if len(pil_frames) < 2:
-        return None
-
-    return _encode_gif(pil_frames, durations), len(pil_frames)
+    num_frames = 12
+    title = item_title or Path(renderer_data.get("filename") or "Item").stem
+    gif_bytes = _render_showcase_board_gif(title, stages, num_frames=num_frames, frame_ms=130)
+    return gif_bytes, num_frames
 
 
 def render_standard_item_gif(
@@ -447,7 +887,6 @@ def render_standard_item_gif(
     spread = int(item.get("spread_type") or 0)
     action = int(item.get("action_type") or 0)
 
-    # Determine candidate animation frame count
     span = 1
     if action == 21:  # Animated Foreground
         span = 4
@@ -467,7 +906,6 @@ def render_standard_item_gif(
         if _is_non_empty(crop):
             raw_frames.append(crop)
 
-    # Ensure frames actually differ pixel-wise (don't animate identical static copies)
     if len(raw_frames) < 2:
         return None
     first_arr = np.array(raw_frames[0])
@@ -476,10 +914,22 @@ def render_standard_item_gif(
 
     pad = 8
     w, h = cs + pad * 2, cs + pad * 2
-    upscaled: list[Image.Image] = []
+    prepared: list[Image.Image] = []
     for fr in raw_frames:
         canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         canvas.alpha_composite(fr, (pad, pad))
-        upscaled.append(canvas.resize((w * scale, h * scale), Image.Resampling.NEAREST))
+        up = canvas.resize((w * scale, h * scale), Image.Resampling.NEAREST)
+        wm = apply_watermark(up, is_gif_frame=True)
+        prepared.append(wm.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=255))
 
-    return _encode_gif(upscaled, [260] * len(upscaled)), len(upscaled)
+    buf = io.BytesIO()
+    prepared[0].save(
+        buf,
+        format="GIF",
+        save_all=True,
+        append_images=prepared[1:],
+        duration=[240] * len(prepared),
+        loop=0,
+        optimize=False,
+    )
+    return buf.getvalue(), len(prepared)
