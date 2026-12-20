@@ -13,6 +13,12 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 import aiohttp
 from PIL import Image
 
+from ..parsers.item_animator import (
+    parse_item_renderer_full,
+    render_renderer_gif,
+    render_standard_item_gif,
+    summarize_item_effects,
+)
 from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
 from .priority_sorter import (
     infer_how_to_obtain,
@@ -79,6 +85,11 @@ COMMANDS: list[dict[str, Any]] = [
         "name": "howtoget",
         "description": "Deduce how to obtain any Growtopia item (recipe, event, pass, store, dungeon)",
         "options": [{"type": STRING, "name": "query", "description": "Item id or name", "required": True}],
+    },
+    {
+        "name": "animate",
+        "description": "Render an animated GIF and full visual/particle effects breakdown for an item",
+        "options": [{"type": STRING, "name": "query", "description": "Item name, id, or ItemRenderer XML name", "required": True}],
     },
     {"name": "hunt", "description": "Run a CDN hunt now", "default_member_permissions": MANAGE_GUILD},
     {
@@ -317,6 +328,80 @@ class DiscordBot:
         tx, ty = int(item.get("texture_x") or 0), int(item.get("texture_y") or 0)
         return await asyncio.to_thread(lambda: image_to_png_bytes(crop_sprite_cell(img, tx, ty, cell_size=cell, scale=scale)))
 
+    def find_renderer_xml(self, filename: str) -> Path | None:
+        if not filename:
+            return None
+        clean = Path(filename).name
+        if not clean.lower().endswith(".xml"):
+            clean += ".xml"
+        # Check CDN snapshots first, then effective Growtopia/extracted baseline
+        cdn_root = self.config.snapshots_dir / "cdn"
+        if cdn_root.exists():
+            hits = sorted(cdn_root.glob(f"*/cache/GameData/ItemRenderers/{clean}"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if hits:
+                return hits[0]
+        gt = self.hub.local.effective_gt_dir()
+        if gt:
+            for sub in (gt / "cache" / "GameData" / "ItemRenderers" / clean, gt / "GameData" / "ItemRenderers" / clean):
+                if sub.is_file():
+                    return sub
+        return None
+
+    def _sync_load_sheet(self, name: str) -> Image.Image | None:
+        path = self.hub.local.resolve_sheet_path(sheet_file_name(name))
+        if path is None:
+            return None
+        try:
+            img, _ = decode_rttex_file(path)
+            return img
+        except Exception:
+            return None
+
+    async def render_item_visual(
+        self,
+        item: dict[str, Any],
+        scale: int = 4,
+    ) -> tuple[bytes | None, str, str, dict[str, Any], int]:
+        """Return `(blob, filename, content_type, effects_info, frame_count)`. Prefers animated GIF!"""
+        rfile = item.get("renderer_file") or ""
+        rpath = self.find_renderer_xml(rfile) if rfile else None
+        rdata: dict[str, Any] | None = None
+        if rpath:
+            try:
+                rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
+            except Exception:
+                rdata = None
+
+        effects = summarize_item_effects(item, rdata)
+
+        # 1. Try XML ItemRenderer animated GIF
+        if rdata:
+            # Ensure referenced sheets exist locally or download if missing
+            for sp in (rdata.get("sprites") or {}).values():
+                if sp.get("file") and self.hub.local.resolve_sheet_path(sheet_file_name(sp["file"])) is None:
+                    await self.download_sheet(sheet_file_name(sp["file"]))
+            try:
+                gif_res = await asyncio.to_thread(render_renderer_gif, rdata, self._sync_load_sheet, scale)
+                if gif_res:
+                    return gif_res[0], f"item_{item['id']}.gif", "image/gif", effects, gif_res[1]
+            except Exception as exc:
+                log.warning("XML GIF render failed for %s: %s", rfile, exc)
+
+        # 2. Try standard multi-frame animated GIF (animated foregrounds / wearables)
+        if item.get("texture"):
+            if self.hub.local.resolve_sheet_path(sheet_file_name(item["texture"])) is None:
+                await self.download_sheet(sheet_file_name(item["texture"]))
+            try:
+                std_res = await asyncio.to_thread(render_standard_item_gif, item, self._sync_load_sheet, scale)
+                if std_res:
+                    return std_res[0], f"item_{item['id']}.gif", "image/gif", effects, std_res[1]
+            except Exception:
+                pass
+
+        # 3. Static 4x PNG fallback
+        png = await self.crop_item_icon(item, scale=scale)
+        return png, f"item_{item['id']}.png", "image/png", effects, 1 if png else 0
+
     async def drain(self, table: str, handle: Callable[[list[dict[str, Any]]], Awaitable[None]], batch: int = 100) -> None:
         key = f"discord_cursor_{table}"
         while rows := self.db.rows_after(table, int(self.db.get_setting(key, 0)), batch):
@@ -477,29 +562,52 @@ class DiscordBot:
             for r, s in priority_hits[:12]:
                 fname = Path(r["asset_path"]).name
                 lines.append(f"• **[{s['priority']}]** `{fname}` ({r['category']}) — {r['summary'][:140]}")
-                # If new XML renderer, try cropping its primary sprite!
+                # If new XML renderer, try rendering its full animated GIF + effects (fallback to static sprite)!
                 if len(pfiles) < 4 and r.get("change_type") == "ADDED" and "Renderers" in r["asset_path"]:
-                    sem = json.loads(r.get("semantic_json") or "{}")
-                    sprites = sem.get("sprites") or []
-                    if sprites and sprites[0].get("file") and "," in str(sprites[0].get("frame", "")):
+                    rpath = self.find_renderer_xml(fname)
+                    rendered_gif = False
+                    if rpath:
                         try:
-                            fx, fy = (int(v.strip()) for v in str(sprites[0]["frame"]).split(",")[:2])
-                            simg = await self.sheet_image(sheet_file_name(sprites[0]["file"]))
-                            if simg is not None:
-                                cell = guess_cell_size(sprites[0]["file"], simg.width, simg.height)
-                                png = await asyncio.to_thread(
-                                    lambda si=simg, x=fx, y=fy, c=cell: image_to_png_bytes(crop_sprite_cell(si, x, y, cell_size=c, scale=4))
-                                )
-                                att = f"rend_{r['id']}.png"
-                                pfiles.append((att, png, "image/png"))
+                            rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
+                            eff = summarize_item_effects(None, rdata)
+                            gif_res = await asyncio.to_thread(render_renderer_gif, rdata, self._sync_load_sheet, 4)
+                            if gif_res:
+                                att = f"rend_{r['id']}.gif"
+                                pfiles.append((att, gif_res[0], "image/gif"))
                                 embeds.append({
-                                    "title": f"New {r['category']}: {Path(fname).stem}",
-                                    "description": f"**Status:** `LEAK ONLY (Pre-Release)` · **Projected:** TBA (not in items.dat yet)\n{r['summary'][:260]}",
+                                    "title": f"New {r['category']}: {Path(fname).stem} ({gif_res[1]}f animated)",
+                                    "description": (
+                                        f"**Status:** `LEAK ONLY (Pre-Release)` · **Projected:** TBA\n"
+                                        f"{eff['summary'][:500]}"
+                                    ),
                                     "color": SHADE["LEAK"],
                                     "image": {"url": f"attachment://{att}"},
                                 })
+                                rendered_gif = True
                         except Exception:
                             pass
+                    if not rendered_gif:
+                        sem = json.loads(r.get("semantic_json") or "{}")
+                        sprites = sem.get("sprites") or []
+                        if sprites and sprites[0].get("file") and "," in str(sprites[0].get("frame", "")):
+                            try:
+                                fx, fy = (int(v.strip()) for v in str(sprites[0]["frame"]).split(",")[:2])
+                                simg = await self.sheet_image(sheet_file_name(sprites[0]["file"]))
+                                if simg is not None:
+                                    cell = guess_cell_size(sprites[0]["file"], simg.width, simg.height)
+                                    png = await asyncio.to_thread(
+                                        lambda si=simg, x=fx, y=fy, c=cell: image_to_png_bytes(crop_sprite_cell(si, x, y, cell_size=c, scale=4))
+                                    )
+                                    att = f"rend_{r['id']}.png"
+                                    pfiles.append((att, png, "image/png"))
+                                    embeds.append({
+                                        "title": f"New {r['category']}: {Path(fname).stem}",
+                                        "description": f"**Status:** `LEAK ONLY (Pre-Release)` · **Projected:** TBA (not in items.dat yet)\n{r['summary'][:260]}",
+                                        "color": SHADE["LEAK"],
+                                        "image": {"url": f"attachment://{att}"},
+                                    })
+                            except Exception:
+                                pass
 
             summary_embed = {
                 "title": f"Priority GameData / Feature Leaks ({len(priority_hits)})",
@@ -536,23 +644,28 @@ class DiscordBot:
                 f"  ↳ Signals: `{reasons}`"
             )
 
-            # Attach cropped 4x PNG icons for the top 6 most important items!
+            # Attach animated GIF (or cropped 4x PNG fallback) + effects for the top 6 most important items!
             if len(files) < 6 and entry.get("item"):
-                png = await self.crop_item_icon(entry["item"], scale=4)
-                if png:
-                    att = f"rel_{entry['item_id']}.png"
-                    files.append((att, png, "image/png"))
-                    embeds.append({
-                        "title": f"#{entry['item_id']} {entry['name']} ({entry['priority']})",
+                blob, fname_att, ctype, eff, fcnt = await self.render_item_visual(entry["item"], scale=4)
+                if blob:
+                    files.append((fname_att, blob, ctype))
+                    fx_line = f"\n**Effects:** {', '.join(eff['tags'][:4])}" if eff.get("tags") else ""
+                    anim_badge = f" · {fcnt}f GIF" if ctype == "image/gif" else ""
+                    embed_item: dict[str, Any] = {
+                        "title": f"#{entry['item_id']} {entry['name']} ({entry['priority']}{anim_badge})",
                         "description": (
                             f"**Status:** `{rel_st['label']}`\n"
                             f"**Projected:** {rel_st['projected']}\n"
-                            f"**How to get:** {obtain_str}\n"
-                            f"`{reasons}`"
+                            f"**How to get:** {obtain_str}{fx_line}"
                         ),
                         "color": SHADE["LEAK"] if entry["priority"] == "P0" else SHADE["FEATURE"],
-                        "thumbnail": {"url": f"attachment://{att}"},
-                    })
+                    }
+                    # Show animated GIFs as full image so Discord plays them cleanly; static icons as thumbnail
+                    if ctype == "image/gif":
+                        embed_item["image"] = {"url": f"attachment://{fname_att}"}
+                    else:
+                        embed_item["thumbnail"] = {"url": f"attachment://{fname_att}"}
+                    embeds.append(embed_item)
 
         main_embed = {
             "title": heading,
@@ -652,6 +765,8 @@ class DiscordBot:
             return await self.cmd_priority()
         if name == "howtoget":
             return await self.cmd_howtoget(str(opts["query"]))
+        if name == "animate":
+            return await self.cmd_animate(str(opts["query"]))
         if name == "hunt":
             return await self.cmd_hunt(), None
         if name == "items-upload":
@@ -751,22 +866,22 @@ class DiscordBot:
         others = [h for h in hits if h["id"] != it["id"]][:6]
         if others:
             fields.append({"name": "also", "value": "\n".join(f"#{h['id']} {h['name']}" for h in others), "inline": False})
+        blob, fname_att, ctype, eff, fcnt = await self.render_item_visual(it, scale=4)
+        if eff.get("has_effects"):
+            fields.append({"name": "effects & animation", "value": eff["summary"][:1000], "inline": False})
         embed: dict[str, Any] = {
-            "title": f"#{it['id']} {it['name']}",
-            "description": (it.get("info") or "")[:1000],
+            "title": f"#{it['id']} {it['name']}" + (f" ({fcnt}f GIF)" if ctype == "image/gif" else ""),
+            "description": strip_gt_colors(it.get("info") or "")[:1000],
             "color": SHADE["LEAK"] if it.get("is_null_placeholder") else SHADE["FEATURE"],
             "fields": fields,
         }
         files: Files | None = None
-        if it.get("texture"):
-            img = await self.sheet_image(sheet_file_name(it["texture"]))
-            if img is not None:
-                cell = guess_cell_size(it["texture"], img.width, img.height)
-                png = await asyncio.to_thread(
-                    lambda: image_to_png_bytes(crop_sprite_cell(img, int(it["texture_x"]), int(it["texture_y"]), cell_size=cell, scale=4))
-                )
-                files = [(f"item_{it['id']}.png", png, "image/png")]
-                embed["thumbnail"] = {"url": f"attachment://item_{it['id']}.png"}
+        if blob:
+            files = [(fname_att, blob, ctype)]
+            if ctype == "image/gif":
+                embed["image"] = {"url": f"attachment://{fname_att}"}
+            else:
+                embed["thumbnail"] = {"url": f"attachment://{fname_att}"}
         return {"embeds": [embed]}, files
 
     def cmd_buckets(self) -> dict[str, Any]:
@@ -822,12 +937,61 @@ class DiscordBot:
             "fields": fields,
         }
         files: Files | None = None
-        png = await self.crop_item_icon(it, scale=5)
-        if png:
-            att = f"how_{it['id']}.png"
-            files = [(att, png, "image/png")]
-            embed["thumbnail"] = {"url": f"attachment://{att}"}
+        blob, fname_att, ctype, eff, fcnt = await self.render_item_visual(it, scale=5)
+        if eff.get("has_effects"):
+            fields.append({"name": "effects & animation", "value": eff["summary"][:1000], "inline": False})
+        if blob:
+            files = [(fname_att, blob, ctype)]
+            if ctype == "image/gif":
+                embed["image"] = {"url": f"attachment://{fname_att}"}
+            else:
+                embed["thumbnail"] = {"url": f"attachment://{fname_att}"}
         return {"embeds": [embed]}, files
+
+    async def cmd_animate(self, query: str) -> tuple[dict[str, Any], Files | None]:
+        q = query.strip()
+        hits = self.db.query_items(q=q, hide_seeds=True, limit=8)["items"]
+        it = next((h for h in hits if h["name"].lower() == q.lower() or str(h["id"]) == q), hits[0] if hits else None)
+
+        if it is not None:
+            blob, fname_att, ctype, eff, fcnt = await self.render_item_visual(it, scale=5)
+            rel_st = infer_release_status(it)
+            obtain = infer_how_to_obtain(it, self.db, self.hub.local.gamedata_snapshot)
+            fields = [
+                {"name": "release status", "value": f"`{rel_st['label']}` · {rel_st['projected']}", "inline": False},
+                {"name": "effects & animations", "value": eff["summary"][:1000], "inline": False},
+                {"name": "how to get", "value": obtain["summary"][:500], "inline": False},
+            ]
+            embed: dict[str, Any] = {
+                "title": f"#{it['id']} {it['name']} — {'Animated GIF (' + str(fcnt) + ' frames)' if ctype == 'image/gif' else 'Static Sprite'}",
+                "description": strip_gt_colors(it.get("info") or "")[:600],
+                "color": SHADE["LEAK"] if ctype == "image/gif" else SHADE["FEATURE"],
+                "fields": fields,
+            }
+            files: Files | None = None
+            if blob:
+                files = [(fname_att, blob, ctype)]
+                embed["image"] = {"url": f"attachment://{fname_att}"}
+            return {"embeds": [embed]}, files
+
+        # Fallback: direct ItemRenderer XML lookup by filename (works even for unreleased leaks not in items.dat!)
+        rpath = self.find_renderer_xml(q)
+        if rpath:
+            rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
+            eff = summarize_item_effects(None, rdata)
+            gif_res = await asyncio.to_thread(render_renderer_gif, rdata, self._sync_load_sheet, 5)
+            embed = {
+                "title": f"Renderer Leak: {rpath.stem}" + (f" ({gif_res[1]}f GIF)" if gif_res else ""),
+                "description": "**Status:** `LEAK ONLY (Pre-Release)` · **Projected:** TBA (XML renderer)\n\n" + eff["summary"][:1000],
+                "color": SHADE["LEAK"],
+            }
+            if gif_res:
+                att = f"{rpath.stem}.gif"
+                embed["image"] = {"url": f"attachment://{att}"}
+                return {"embeds": [embed]}, [(att, gif_res[0], "image/gif")]
+            return {"embeds": [embed]}, None
+
+        return {"content": f"no item or ItemRenderer XML matches `{q}`"}, None
 
     async def cmd_hunt(self) -> dict[str, Any]:
         result = await self.hub.run_cdn_hunt()
