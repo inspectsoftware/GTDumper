@@ -23,6 +23,7 @@ from ..parsers.item_animator import (
     summarize_item_effects,
 )
 from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
+from ..parsers.showitem_renderer import render_showitem_sheet_gif
 from ..parsers.visual_studio import (
     render_avatar_tryon_gif,
     render_player_chart_png,
@@ -115,6 +116,11 @@ COMMANDS: list[dict[str, Any]] = [
         "name": "animate",
         "description": "Render a sorted multi-stage animated GIF & full visual/particle FX breakdown",
         "options": [{"type": STRING, "name": "query", "description": "Item name, id, or ItemRenderer XML name", "required": True}],
+    },
+    {
+        "name": "showitem",
+        "description": "Full animated visual dossier GIF for ANY item (icon, stats, price, avatar preview, all forms & FX)",
+        "options": [{"type": STRING, "name": "query", "description": "Any Growtopia item name or id", "required": True}],
     },
     {
         "name": "wear",
@@ -1233,6 +1239,8 @@ class DiscordBot:
             return await self.cmd_howtoget(str(opts["query"]))
         if name == "animate":
             return await self.cmd_animate(str(opts["query"]))
+        if name == "showitem":
+            return await self.cmd_showitem(str(opts["query"]))
         if name == "wear":
             return await self.cmd_wear(str(opts["items"]))
         if name == "unlocks":
@@ -1459,6 +1467,80 @@ class DiscordBot:
             return {"embeds": [embed]}, None
 
         return {"content": f"no item or ItemRenderer XML matches `{q}`"}, None
+
+    async def cmd_showitem(self, query: str) -> tuple[dict[str, Any], Files | None]:
+        """Render the all-in-one animated visual dossier sheet GIF for ANY item in Growtopia."""
+        q = query.strip()
+        hits = self.db.query_items(q=q, hide_seeds=True, limit=8)["items"] or self.db.query_items(q=q, limit=8)["items"]
+        if not hits:
+            return {"content": f"no item matches `{query}`"}, None
+        it = next((h for h in hits if h["name"].lower() == q.lower() or str(h["id"]) == q), hits[0])
+
+        # Ensure base avatar sheets, official _icon sheet, main sheet, and all XML renderer sheets are present!
+        for base_ref in ("game/player_head.rttex", "game/player_eyes.rttex", "game/player_arm.rttex"):
+            if self.hub.local.resolve_sheet_path(base_ref) is None:
+                await self.download_sheet(base_ref)
+        tex = it.get("texture") or ""
+        if tex:
+            if self.hub.local.resolve_sheet_path(sheet_rel_path(tex)) is None:
+                await self.download_sheet(sheet_rel_path(tex))
+            stem = Path(tex).stem
+            if stem.lower().startswith("player_") and not stem.lower().endswith("_icon"):
+                ic_ref = f"game/{stem}_icon.rttex"
+                if self.hub.local.resolve_sheet_path(ic_ref) is None:
+                    await self.download_sheet(ic_ref)
+
+        rdata: dict[str, Any] | None = None
+        rfile = it.get("renderer_file") or ""
+        rpath = self.find_renderer_xml(rfile) if rfile else None
+        if rpath:
+            try:
+                rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
+                await self.ensure_renderer_sheets(rdata)
+            except Exception:
+                rdata = None
+
+        # Resolve paired-seed splice recipe icons if spliceable!
+        recipe_ings: list[tuple[str, Image.Image | None]] | None = None
+        r0, r1 = int(it.get("recipe_0") or 0), int(it.get("recipe_1") or 0)
+        if not (r0 and r1) and not it.get("is_seed"):
+            seed_it = self.db.get_item(int(it["id"]) + 1)
+            if seed_it and seed_it.get("is_seed"):
+                r0, r1 = int(seed_it.get("recipe_0") or 0), int(seed_it.get("recipe_1") or 0)
+        if r0 and r1:
+            recipe_ings = []
+            for rid in (r0, r1):
+                ing = self.db.get_item(rid)
+                if ing and ing.get("is_seed") and ing["name"].endswith(" Seed") and rid > 0:
+                    parent = self.db.get_item(rid - 1)
+                    if parent and parent["name"].lower() == ing["name"][:-5].lower():
+                        ing = parent
+                if ing:
+                    im_ing = await self.render_item_preview_pil(ing)
+                    recipe_ings.append((ing["name"], im_ing))
+                else:
+                    recipe_ings.append((f"#{rid}", None))
+
+        obtain = infer_how_to_obtain(it, self.db, self.hub.local.gamedata_snapshot)
+        rel_st = infer_release_status(it)
+        gif_bytes, fcnt = await asyncio.to_thread(
+            render_showitem_sheet_gif,
+            it,
+            obtain,
+            rel_st,
+            self._sync_load_sheet,
+            rdata,
+            recipe_ings,
+            12,
+            130,
+        )
+        att_name = f"showitem_{it['id']}.gif"
+        embed = {
+            "title": f"#{it['id']} {it['name']} · Full Animated Dossier ({fcnt}f)",
+            "color": SHADE["LEAK"] if str(it.get("tier") or "") == "6" else SHADE["FEATURE"],
+            "image": {"url": f"attachment://{att_name}"},
+        }
+        return {"embeds": [embed]}, [(att_name, gif_bytes, "image/gif")]
 
     async def cmd_wear(self, raw_items: str) -> tuple[dict[str, Any], Files | None]:
         parts = [p.strip() for p in raw_items.split(",") if p.strip()][:8]

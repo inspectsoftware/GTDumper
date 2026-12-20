@@ -26,6 +26,7 @@ from ..parsers.gamedata import diff_gamedata_dirs
 from ..parsers.item_animator import parse_item_renderer_full, render_renderer_gif, render_standard_item_gif
 from ..parsers.items_dat import diff_items_dat, parse_items_dat_bytes
 from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
+from ..parsers.showitem_renderer import _load_official_icon, render_showitem_sheet_gif
 from ..parsers.sprite_diff import diff_rttex_sheets, scan_unmapped_sprites
 from ..parsers.visual_studio import render_player_chart_png
 from ..trackers.scheduler import IntelligenceHub
@@ -283,6 +284,70 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         if std:
             return web.Response(body=std[0], content_type="image/gif", headers={"Cache-Control": "public, max-age=3600"})
         raise web.HTTPNotFound(text="No animation available for this item")
+
+    async def api_item_showitem_gif(request: web.Request) -> web.Response:
+        iid = int(request.match_info["id"])
+        item = db.get_item(iid)
+        if not item:
+            raise web.HTTPNotFound(text="Item not found")
+
+        def _load_sh(ref: str) -> Image.Image | None:
+            p = hub.local.resolve_sheet_path(ref)
+            return _load_decoded_sheet(p) if p else None
+
+        # Ensure base avatar sheets + item texture + official player_*_icon sheet are available
+        for base_ref in ("game/player_head.rttex", "game/player_eyes.rttex", "game/player_arm.rttex"):
+            if hub.local.resolve_sheet_path(base_ref) is None:
+                await hub.ensure_cdn_sheet(base_ref)
+        tex = item.get("texture") or ""
+        if tex:
+            if hub.local.resolve_sheet_path(tex) is None:
+                await hub.ensure_cdn_sheet(tex)
+            stem = Path(tex).stem
+            if stem.lower().startswith("player_") and not stem.lower().endswith("_icon"):
+                ic_ref = f"game/{stem}_icon.rttex"
+                if hub.local.resolve_sheet_path(ic_ref) is None:
+                    await hub.ensure_cdn_sheet(ic_ref)
+
+        rdata = None
+        rfile = item.get("renderer_file") or ""
+        if rfile:
+            rpath = hub.local.find_renderer_xml(rfile)
+            if rpath:
+                rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
+                for sp in (rdata.get("sprites") or {}).values():
+                    if sp.get("file"):
+                        await hub.ensure_cdn_sheet(sp["file"])
+
+        # Resolve paired-seed splice recipe ingredients for blocks/items
+        recipe_ings: list[tuple[str, Image.Image | None]] | None = None
+        r0, r1 = int(item.get("recipe_0") or 0), int(item.get("recipe_1") or 0)
+        if not (r0 and r1) and not item.get("is_seed"):
+            seed_it = db.get_item(int(item["id"]) + 1)
+            if seed_it and seed_it.get("is_seed"):
+                r0, r1 = int(seed_it.get("recipe_0") or 0), int(seed_it.get("recipe_1") or 0)
+        if r0 and r1:
+            recipe_ings = []
+            for rid in (r0, r1):
+                ing = db.get_item(rid)
+                if ing and ing.get("is_seed") and ing["name"].endswith(" Seed") and rid > 0:
+                    parent = db.get_item(rid - 1)
+                    if parent and parent["name"].lower() == ing["name"][:-5].lower():
+                        ing = parent
+                if ing:
+                    if ing.get("texture") and hub.local.resolve_sheet_path(ing["texture"]) is None:
+                        await hub.ensure_cdn_sheet(ing["texture"])
+                    im_ing = await asyncio.to_thread(_load_official_icon, ing, _load_sh, None)
+                    recipe_ings.append((ing["name"], im_ing))
+                else:
+                    recipe_ings.append((f"#{rid}", None))
+
+        obtain = infer_how_to_obtain(item, db, hub.local.gamedata_snapshot)
+        rel_st = infer_release_status(item)
+        gif_bytes, _ = await asyncio.to_thread(
+            render_showitem_sheet_gif, item, obtain, rel_st, _load_sh, rdata, recipe_ings, 12, 130
+        )
+        return web.Response(body=gif_bytes, content_type="image/gif", headers={"Cache-Control": "public, max-age=3600"})
 
     async def api_unlocks(request: web.Request) -> web.Response:
         days = min(max(int(request.query.get("days", "180")), 7), 365)
@@ -626,6 +691,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
     app.router.add_get("/api/items/{id:\\d+}/recipe", api_item_recipe)
     app.router.add_get("/api/items/{id:\\d+}/icon.png", api_item_icon)
     app.router.add_get("/api/items/{id:\\d+}/animate.gif", api_item_animate_gif)
+    app.router.add_get("/api/items/{id:\\d+}/showitem.gif", api_item_showitem_gif)
     app.router.add_get("/api/item-diffs", api_item_diffs)
     app.router.add_get("/api/unlocks", api_unlocks)
     app.router.add_get("/api/dossiers", api_dossiers)
