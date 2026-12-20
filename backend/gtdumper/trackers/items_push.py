@@ -13,6 +13,7 @@ import aiohttp
 
 from ..config import Config
 from ..parsers.gamedata import sha256_file
+from .telemetry import collect_full_telemetry
 
 log = logging.getLogger("gtdumper.push")
 
@@ -96,14 +97,35 @@ async def push_cache_once(config: Config, cache_dir: Path, session: aiohttp.Clie
             await sess.close()
 
 
+async def push_telemetry_once(config: Config, session: aiohttp.ClientSession | None = None) -> dict[str, object]:
+    """Collect live Growtopia telemetry from residential IP and push to Railway `/api/ingest/telemetry`."""
+    url = config.push_url.rstrip("/") + "/api/ingest/telemetry"
+    headers = {"Authorization": f"Bearer {config.ingest_key}"}
+    snap = await collect_full_telemetry(config)
+    own_sess = session is None
+    sess = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
+    try:
+        async with sess.post(url, json=snap, headers=headers) as resp:
+            body = await resp.text()
+            if resp.status == 200:
+                log.info("pushed live telemetry (players=%s): %s", (snap.get("detail") or {}).get("online_user"), body[:160])
+                return {"ok": True, "players": (snap.get("detail") or {}).get("online_user", 0), "response": body}
+            log.warning("telemetry push rejected (HTTP %s): %s", resp.status, body[:200])
+            return {"ok": False, "status": resp.status, "body": body[:200]}
+    finally:
+        if own_sess:
+            await sess.close()
+
+
 async def push_items_forever(config: Config, items_path: Path) -> None:
     url = config.push_url.rstrip("/") + "/api/ingest/items-dat"
     headers = {"Authorization": f"Bearer {config.ingest_key}"}
     state_file = config.data_dir / "last_pushed_items.sha"
     pushed = state_file.read_text(encoding="utf-8").strip() if state_file.exists() else ""
     cache_dir = items_path.parent
+    last_tel_push = 0.0
 
-    log.info("items + hotfix pusher started (watching %s -> %s, last=%s)", cache_dir, url, pushed[:12] or "none")
+    log.info("items + hotfix + telemetry pusher started (watching %s -> %s, last=%s)", cache_dir, url, pushed[:12] or "none")
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as session:
         while True:
@@ -128,6 +150,12 @@ async def push_items_forever(config: Config, items_path: Path) -> None:
                 # Also sync any new/modified Growtopia hotfix cache assets (ItemRenderers, game/pets, wings, store_buttons!)
                 if cache_dir.is_dir():
                     await push_cache_once(config, cache_dir, session=session)
+
+                # Push live residential telemetry every 120s (gives Railway real players, WOTD, live CDN bucket & 24h chart!)
+                now = asyncio.get_running_loop().time()
+                if now - last_tel_push >= 120.0:
+                    await push_telemetry_once(config, session=session)
+                    last_tel_push = now
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 log.warning("push failed: %s", e)
             except Exception:

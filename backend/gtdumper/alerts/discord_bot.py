@@ -1037,25 +1037,33 @@ class DiscordBot:
 
     async def _build_status_payload(self, live_board: bool = False) -> tuple[dict[str, Any], Files | None]:
         tel = self.db.get_latest_telemetry() or {}
-        gt1 = tel.get("server_data", {}).get("growtopia1", {})
-        detail = tel.get("detail", {})
-        stores = tel.get("stores", {})
-        maint = gt1.get("maint_active")
+        sd = tel.get("server_data") or {}
+        gt1 = sd.get("growtopia1") or {}
+        gt2 = sd.get("growtopia2") or {}
+        gt = gt1 if (gt1.get("ok") and gt1.get("server")) else (gt2 if gt2.get("server") else gt1)
+        detail = tel.get("detail") or {}
+        stores = tel.get("stores") or {}
+        maint = bool(gt.get("maint_active"))
         ext_snap = self.db.get_latest_snapshot("client_extract")
         ext_label = ext_snap["label"] if ext_snap else "none"
         cal = await asyncio.to_thread(scan_trade_lock_calendar, self.db, None, 180, 0)
         next_unlock = f"{cal[0]['name']} ({cal[0]['unlock_date']} · {cal[0]['days_left']}d)" if cal else "—"
+        online = int(detail.get("online_user") or 0)
+        gw = f"`{gt['server']}:{gt.get('port', 0)}`" if gt.get("server") else "—"
+        live_b = stores.get("windows", {}).get("cdn_bucket") or (
+            next((b["bucket_id"] for b in self.db.list_cdn_buckets() if b.get("is_live_installer")), "")
+        ) or "—"
         title = ("LIVE STATUS · MAINTENANCE" if maint else "LIVE STATUS · SERVERS UP") if live_board else ("MAINTENANCE" if maint else "servers up")
         embed: dict[str, Any] = {
             "title": title,
-            "description": (gt1.get("maint_message") or "")[:1000] if maint else "",
+            "description": (gt.get("maint_message") or "")[:1000] if maint else "",
             "color": SHADE["CRITICAL"] if maint else SHADE["UPDATE"],
             "fields": [
-                {"name": "players online", "value": f"**{detail.get('online_user', 0):,}**", "inline": True},
+                {"name": "players online", "value": f"**{online:,}**" if online > 0 else "syncing…", "inline": True},
                 {"name": "client", "value": f"v{stores.get('ios', {}).get('version', '—')}", "inline": True},
-                {"name": "live bucket", "value": f"`{stores.get('windows', {}).get('cdn_bucket', '—')}`", "inline": True},
-                {"name": "gateway", "value": f"`{gt1.get('server', '—')}:{gt1.get('port', '—')}`", "inline": True},
-                {"name": "betas", "value": ", ".join(b["label"] for b in gt1.get("betas", [])) or "—", "inline": True},
+                {"name": "live bucket", "value": f"`{live_b}`", "inline": True},
+                {"name": "gateway", "value": gw, "inline": True},
+                {"name": "betas", "value": ", ".join(b["label"] for b in gt.get("betas", [])) or "—", "inline": True},
                 {"name": "world of the day", "value": detail.get("wotd_name") or "—", "inline": True},
                 {"name": "extracted build", "value": f"`{ext_label}`", "inline": True},
                 {"name": "next trade unlock", "value": next_unlock[:180], "inline": False},
@@ -1068,7 +1076,7 @@ class DiscordBot:
             embed["thumbnail"] = {"url": detail["wotd_url"]}
 
         files: Files | None = None
-        hist = self.db.list_telemetry_history(limit=120)
+        hist = [h for h in self.db.list_telemetry_history(limit=150) if int(h.get("online_users") or 0) > 0]
         if hist:
             chart_png = await asyncio.to_thread(render_player_chart_png, hist, tel)
             embed["image"] = {"url": "attachment://chart_players.png"}
@@ -1087,10 +1095,26 @@ class DiscordBot:
         payload, files = await self._build_status_payload(live_board=True)
         payload["allowed_mentions"] = {"parse": []}
         saved = self.db.get_setting("live_status_msg", {}) or {}
-        if saved.get("channel_id") == cid and saved.get("message_id"):
+        mid = saved.get("message_id") if saved.get("channel_id") == cid else ""
+
+        # If not saved yet, reuse an existing bot LIVE STATUS message in `#servers-status` so we never duplicate!
+        if not mid:
+            try:
+                recent = await self.api("GET", f"/channels/{cid}/messages?limit=8")
+                for m in recent or []:
+                    if (m.get("author") or {}).get("id") == self.app_id:
+                        embs = m.get("embeds") or []
+                        if embs and str(embs[0].get("title", "")).startswith("LIVE STATUS"):
+                            mid = m["id"]
+                            self.db.set_setting("live_status_msg", {"channel_id": cid, "message_id": mid})
+                            break
+            except Exception:
+                pass
+
+        if mid:
             patch_payload = {**payload, "attachments": []}
             try:
-                await self.api("PATCH", f"/channels/{cid}/messages/{saved['message_id']}", patch_payload, files)
+                await self.api("PATCH", f"/channels/{cid}/messages/{mid}", patch_payload, files)
                 return
             except DiscordError as exc:
                 if exc.status not in (404, 403):

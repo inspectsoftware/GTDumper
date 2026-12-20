@@ -762,7 +762,10 @@ class Database:
 
     # ---------------- Telemetry ----------------
     def record_telemetry(self, snapshot: dict[str, Any]) -> int:
-        gt1 = snapshot.get("server_data", {}).get("growtopia1", {})
+        sd = snapshot.get("server_data") or {}
+        g1 = sd.get("growtopia1") or {}
+        g2 = sd.get("growtopia2") or {}
+        gt1 = g1 if (g1.get("ok") and g1.get("server")) else (g2 if g2.get("server") else g1)
         detail = snapshot.get("detail", {})
         ios = snapshot.get("stores", {}).get("ios", {})
         win = snapshot.get("stores", {}).get("windows", {})

@@ -228,15 +228,61 @@ async def collect_full_telemetry(config: Config) -> dict[str, Any]:
     }
 
 
+def _active_server_data(snap: dict[str, Any] | None) -> dict[str, Any]:
+    """Return healthy growtopia1 or fallback to growtopia2 so single-host timeouts never blank gateway/betas."""
+    sd = (snap or {}).get("server_data") or {}
+    g1 = sd.get("growtopia1") or {}
+    g2 = sd.get("growtopia2") or {}
+    if g1.get("ok") and g1.get("server"):
+        return g1
+    if g2.get("ok") and g2.get("server"):
+        return g2
+    return g1 if g1.get("server") else g2
+
+
+def merge_telemetry_fallback(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict[str, Any]:
+    """Preserve last-known-good fields (players, WOTD, live bucket, server_data) when Cloudflare blocks datacenter polls."""
+    if not prev:
+        return curr
+    merged = {
+        **curr,
+        "server_data": dict(curr.get("server_data") or {}),
+        "detail": dict(curr.get("detail") or {}),
+        "stores": dict(curr.get("stores") or {}),
+    }
+
+    # Preserve growtopia1/2 if one timed out
+    for ch in ("growtopia1", "growtopia2"):
+        c_sd = merged["server_data"].get(ch) or {}
+        p_sd = (prev.get("server_data") or {}).get(ch) or {}
+        if not c_sd.get("server") and p_sd.get("server"):
+            merged["server_data"][ch] = p_sd
+
+    # Preserve detail (online_user, WOTD) when Cloudflare blocks datacenter `/detail`
+    c_det = merged["detail"]
+    p_det = prev.get("detail") or {}
+    if not c_det.get("ok") and p_det.get("ok"):
+        merged["detail"] = {**p_det, "carried_from_prev": True}
+
+    # Preserve store channels (Windows/macOS redirect bucket, iOS, Android) if a single fetch fails
+    for st_k in ("windows", "macos", "ios", "android"):
+        c_st = merged["stores"].get(st_k) or {}
+        p_st = (prev.get("stores") or {}).get(st_k) or {}
+        if not c_st.get("ok") and p_st.get("ok"):
+            merged["stores"][st_k] = p_st
+
+    return merged
+
+
 def diff_telemetry(prev: dict[str, Any] | None, curr: dict[str, Any]) -> list[dict[str, Any]]:
     """Detect high-signal infrastructure, maintenance, version, WotD, and CDN bucket transitions."""
     if not prev:
         return []
     alerts: list[dict[str, Any]] = []
 
-    p_gt1 = prev.get("server_data", {}).get("growtopia1", {})
-    c_gt1 = curr.get("server_data", {}).get("growtopia1", {})
-    if p_gt1.get("maint_active") != c_gt1.get("maint_active"):
+    p_gt1 = _active_server_data(prev)
+    c_gt1 = _active_server_data(curr)
+    if p_gt1.get("server") and c_gt1.get("server") and p_gt1.get("maint_active") != c_gt1.get("maint_active"):
         if c_gt1.get("maint_active"):
             alerts.append({
                 "severity": "CRITICAL",
@@ -263,10 +309,10 @@ def diff_telemetry(prev: dict[str, Any] | None, curr: dict[str, Any]) -> list[di
             "payload": {"old_meta": p_gt1["meta"], "new_meta": c_gt1["meta"]},
         })
 
-    # Check beta servers changes
+    # Check beta servers changes (only when both snapshots had live server_data!)
     p_betas = {b["channel"]: f"{b['server']}:{b['port']}" for b in p_gt1.get("betas", [])}
     c_betas = {b["channel"]: f"{b['server']}:{b['port']}" for b in c_gt1.get("betas", [])}
-    if p_betas != c_betas:
+    if p_betas and c_betas and p_betas != c_betas:
         alerts.append({
             "severity": "FEATURE",
             "category": "BETA_SERVER",

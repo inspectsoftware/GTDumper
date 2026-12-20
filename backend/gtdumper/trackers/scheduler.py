@@ -18,7 +18,7 @@ from ..db import Database
 from .cdn_hunter import hunt_cdn_buckets, scan_bucket_assets_and_diff
 from .client_extractor import sync_bucket_client_baseline
 from .local_watcher import LocalGrowtopiaEngine
-from .telemetry import collect_full_telemetry, diff_telemetry
+from .telemetry import collect_full_telemetry, diff_telemetry, merge_telemetry_fallback
 
 
 class IntelligenceHub:
@@ -140,14 +140,43 @@ class IntelligenceHub:
     async def ingest_cache_upload(self, zip_bytes: bytes) -> dict[str, Any]:
         return await asyncio.to_thread(self.local.ingest_cache_bundle, zip_bytes)
 
+    async def ingest_telemetry_push(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Ingest a live telemetry snapshot pushed from a residential client (bypasses Cloudflare datacenter blocks)."""
+        prev = self.db.get_latest_telemetry()
+        curr = merge_telemetry_fallback(prev, snapshot)
+        curr["captured_at"] = float(curr.get("captured_at") or time.time())
+        self.db.record_telemetry(curr)
+        self.scan_status["last_telemetry_at"] = time.time()
+
+        win = curr.get("stores", {}).get("windows", {})
+        if win.get("cdn_bucket"):
+            self.db.upsert_cdn_bucket(
+                bucket_id=win["cdn_bucket"],
+                base_url=win.get("cdn_base_url", ""),
+                status="LIVE_INSTALLER",
+                is_live_installer=True,
+                installer_size=win.get("content_length", 0),
+                installer_last_modified=win.get("last_modified", ""),
+            )
+
+        alerts = diff_telemetry(prev, curr)
+        for a in alerts:
+            await self.emit_event(a["severity"], a["category"], a["title"], a["summary"], a.get("payload"))
+        await self.broadcast({"type": "telemetry", "data": curr})
+        return {"ok": True, "online_user": (curr.get("detail") or {}).get("online_user", 0), "alerts": len(alerts)}
+
     async def run_telemetry_poll(self) -> dict[str, Any]:
         if self.scan_status["telemetry_running"]:
             return {"ok": True, "skipped": True}
         self.scan_status["telemetry_running"] = True
         try:
             prev = self.db.get_latest_telemetry()
-            curr = await collect_full_telemetry(self.config)
-            self.db.record_telemetry(curr)
+            raw_curr = await collect_full_telemetry(self.config)
+            curr = merge_telemetry_fallback(prev, raw_curr)
+            # Only record a new history point if we actually got fresh non-carried player data OR haven't logged recently
+            got_fresh_players = bool((raw_curr.get("detail") or {}).get("ok")) and int((raw_curr.get("detail") or {}).get("online_user") or 0) > 0
+            if got_fresh_players or not prev or not (prev.get("detail") or {}).get("online_user"):
+                self.db.record_telemetry(curr)
             self.scan_status["last_telemetry_at"] = time.time()
 
             # Ensure live installer CDN bucket is registered

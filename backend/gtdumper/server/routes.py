@@ -80,6 +80,17 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
             raise web.HTTPBadRequest(text=f"invalid cache bundle zip: {e}")
         return web.json_response(res)
 
+    async def api_ingest_telemetry(request: web.Request) -> web.Response:
+        expected = f"Bearer {cfg.ingest_key}".encode()
+        if not cfg.ingest_key or not hmac.compare_digest(request.headers.get("Authorization", "").encode(), expected):
+            raise web.HTTPForbidden()
+        try:
+            snap = await request.json()
+            res = await hub.ingest_telemetry_push(snap)
+        except Exception as e:
+            raise web.HTTPBadRequest(text=f"invalid telemetry payload: {e}")
+        return web.json_response(res)
+
     # ---------------- Overview ----------------
     async def api_overview(request: web.Request) -> web.Response:
         telemetry = db.get_latest_telemetry()
@@ -632,6 +643,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
 
     app.router.add_post("/api/ingest/items-dat", api_ingest_items_dat)
     app.router.add_post("/api/ingest/cache-bundle", api_ingest_cache_bundle)
+    app.router.add_post("/api/ingest/telemetry", api_ingest_telemetry)
     app.router.add_post("/api/diff/items", api_diff_items_upload)
     app.router.add_post("/api/diff/rttex", api_diff_rttex_upload)
     app.router.add_post("/api/diff/binary", api_diff_binary_upload)
