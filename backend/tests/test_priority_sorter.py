@@ -7,8 +7,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from datetime import date
+
 from gtdumper.alerts.priority_sorter import (
     infer_how_to_obtain,
+    infer_release_status,
     score_event,
     score_gamedata_diff,
     score_item_change,
@@ -29,7 +32,7 @@ def test_priority_sorter_real_data() -> None:
     assert eye is not None
     ob_eye = infer_how_to_obtain(eye, db, gd)
     assert any("Paid Store" in m or "Immortal" in m for m in ob_eye["methods"]), ob_eye
-    assert any("March 18th, 2027" in n for n in ob_eye["notes"]), ob_eye
+    assert any("March 18, 2027" in n for n in ob_eye["notes"]), ob_eye
     sc_eye = score_item_change({"id": 1, "item_id": 16578, "change_type": "ADDED", "item_name": eye["name"]}, eye, True)
     assert sc_eye["priority"] == "P0" and sc_eye["score"] == 100, sc_eye
 
@@ -73,8 +76,32 @@ def test_priority_sorter_real_data() -> None:
     assert len(ranked) == 2
     assert ranked[0]["item_id"] == 16578
     assert ranked[1]["item_id"] == 16088
+    assert ranked[0]["release_status"]["code"] == "RELEASED"
+
+    # 8. Release status & projected date classification across all 4 states
+    ref_day = date(2026, 12, 20)
+    # Leak only (no items.dat record)
+    assert infer_release_status(None, today=ref_day)["code"] == "LEAK_ONLY"
+    # Reserved placeholder (null_item)
+    null_it = db.get_item(16580)
+    if null_it:
+        assert infer_release_status(null_it, today=ref_day)["code"] == "PLACEHOLDER"
+    # Projected / Pre-loaded (iCZE's Cryvern trade-lock May 1st, 2027 -> est. Jan 1, 2027!)
+    cryvern = db.get_item(16608)
+    if cryvern:
+        st_c = infer_release_status(cryvern, today=ref_day)
+        assert st_c["code"] == "PROJECTED", st_c
+        assert "Jan 01, 2027" in st_c["projected"], st_c
+    # Released / Live (Immortal Giant Eye Head trade-lock March 18th, 2027 -> est. Nov 18, 2026)
+    st_eye = infer_release_status(eye, today=ref_day)
+    assert st_eye["code"] == "RELEASED", st_eye
+    # Explicit future month/year in text
+    future_pass = {"id": 99999, "name": "Test Pass Item", "info": "Royal Grow Pass of February 2027!", "flag_names": []}
+    st_fp = infer_release_status(future_pass, today=ref_day)
+    assert st_fp["code"] == "PROJECTED" and "February 2027" in st_fp["projected"], st_fp
+
     db.close()
-    print("PASS: priority sorter, how-to-obtain deduction & anti-noise filtering verified!")
+    print("PASS: priority sorter, release status projection, how-to-obtain & anti-noise filtering verified!")
 
 
 if __name__ == "__main__":

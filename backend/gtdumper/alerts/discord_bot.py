@@ -16,6 +16,7 @@ from PIL import Image
 from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
 from .priority_sorter import (
     infer_how_to_obtain,
+    infer_release_status,
     score_event,
     score_gamedata_diff,
     sort_item_release_batch,
@@ -419,6 +420,7 @@ class DiscordBot:
             buckets = sorted({c["bucket_id"] or "local" for c in unreleased_batch})
             header = (
                 f"{self.ping_prefix('P0')}**{len(unreleased_batch)} Unreleased Pre-Release Sprite(s) Leaked!**\n"
+                f"Status: `LEAK ONLY (Pre-Release)` · Projected: `TBA (not in items.dat yet)`\n"
                 f"Sheets: `{', '.join(sheets[:6])}` · Bucket: `{', '.join(buckets[:3])}`"
             )
             msg = self.sprite_message(unreleased_batch[:6], header)
@@ -492,7 +494,7 @@ class DiscordBot:
                                 pfiles.append((att, png, "image/png"))
                                 embeds.append({
                                     "title": f"New {r['category']}: {Path(fname).stem}",
-                                    "description": r["summary"][:300],
+                                    "description": f"**Status:** `LEAK ONLY (Pre-Release)` · **Projected:** TBA (not in items.dat yet)\n{r['summary'][:260]}",
                                     "color": SHADE["LEAK"],
                                     "image": {"url": f"attachment://{att}"},
                                 })
@@ -524,15 +526,13 @@ class DiscordBot:
         files: Files = []
 
         for entry in ranked[:15]:
-            tag = "LEAKED → RELEASED" if entry["was_previously_leaked"] else (
-                "UN-NULLED" if entry["change_type"] == "UN_NULLED" else entry["change_type"]
-            )
+            rel_st = entry.get("release_status") or infer_release_status(entry.get("item"), entry["was_previously_leaked"])
             reasons = ", ".join(entry["reasons"][:3])
             obtain_str = entry["obtain"]["summary"]
-            extra_note = f" ({entry['obtain']['notes'][0]})" if entry["obtain"].get("notes") else ""
             lines.append(
-                f"**#{entry['item_id']} {entry['name']}** `[{entry['priority']} · {tag}]`\n"
-                f"  ↳ How to get: {obtain_str}{extra_note}\n"
+                f"**#{entry['item_id']} {entry['name']}** `[{entry['priority']} · {rel_st['label']}]`\n"
+                f"  ↳ Projected: `{rel_st['projected']}`\n"
+                f"  ↳ How to get: {obtain_str}\n"
                 f"  ↳ Signals: `{reasons}`"
             )
 
@@ -544,7 +544,12 @@ class DiscordBot:
                     files.append((att, png, "image/png"))
                     embeds.append({
                         "title": f"#{entry['item_id']} {entry['name']} ({entry['priority']})",
-                        "description": f"**How to get:** {obtain_str}{extra_note}\n`{reasons}`",
+                        "description": (
+                            f"**Status:** `{rel_st['label']}`\n"
+                            f"**Projected:** {rel_st['projected']}\n"
+                            f"**How to get:** {obtain_str}\n"
+                            f"`{reasons}`"
+                        ),
                         "color": SHADE["LEAK"] if entry["priority"] == "P0" else SHADE["FEATURE"],
                         "thumbnail": {"url": f"attachment://{att}"},
                     })
@@ -727,7 +732,10 @@ class DiscordBot:
             return {"content": f"no item matches `{query}`{hint}"}, None
         it = next((h for h in hits if h["name"].lower() == query.strip().lower() or str(h["id"]) == query.strip()), hits[0])
         obtain = infer_how_to_obtain(it, self.db, self.hub.local.gamedata_snapshot)
+        rel_st = infer_release_status(it)
         fields = [
+            {"name": "release status", "value": f"`{rel_st['label']}`", "inline": True},
+            {"name": "projected / window", "value": rel_st["projected"][:200], "inline": True},
             {"name": "how to get", "value": obtain["summary"][:1000], "inline": False},
             {"name": "rarity", "value": str(it.get("rarity", "—")), "inline": True},
             {"name": "type", "value": str(it.get("action_name") or it.get("action_type", "—")), "inline": True},
@@ -792,8 +800,11 @@ class DiscordBot:
             return {"content": f"no item matches `{query}`"}, None
         it = next((h for h in hits if h["name"].lower() == query.strip().lower() or str(h["id"]) == query.strip()), hits[0])
         obtain = infer_how_to_obtain(it, self.db, self.hub.local.gamedata_snapshot)
+        rel_st = infer_release_status(it)
         desc = strip_gt_colors(it.get("info") or "")
         fields = [
+            {"name": "release status", "value": f"`{rel_st['label']}`", "inline": True},
+            {"name": "projected / window", "value": rel_st["projected"][:200], "inline": True},
             {"name": "how to obtain", "value": "\n".join(f"• {m}" for m in obtain["methods"])[:1000], "inline": False},
             {"name": "rarity / tier", "value": f"R{it.get('rarity', 0)} · {it.get('tier_name') or 'Standard'}", "inline": True},
             {"name": "type", "value": str(it.get("clothing_name") or it.get("action_name") or "—"), "inline": True},

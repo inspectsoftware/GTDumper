@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -51,8 +52,30 @@ OBTAIN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"fashion\s+show", re.I), "Fashion Show"),
 ]
 
-RE_TRADE_LOCK = re.compile(r"untradeable\s+until\s+([A-Za-z]+\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})", re.I)
+RE_TRADE_LOCK = re.compile(r"untradeable\s+until\s+([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})", re.I)
+RE_MONTH_YEAR = re.compile(
+    r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+(20\d{2})\b",
+    re.I,
+)
 RE_GT_COLOR = re.compile(r"`[0-9a-zA-Z!@#$^&`]")
+
+MONTH_NUM: dict[str, int] = {
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+
+# Standard Ubisoft Growtopia refund-fraud trade-lock duration (~4 months / 120 days)
+TRADE_LOCK_DAYS = 120
 
 HIGH_PRIORITY_GAMEDATA_PATHS = (
     "FeatureEnableFlags.yaml",
@@ -103,7 +126,7 @@ def infer_how_to_obtain(
     tl = RE_TRADE_LOCK.search(info_clean)
     if tl:
         methods.append("Paid Store / Pass / IAP Bundle")
-        notes.append(f"Untradeable until {tl.group(1)}")
+        notes.append(f"Untradeable until {tl.group(1)} {tl.group(2)}, {tl.group(3)}")
 
     # 3. Pattern scan over item name + description
     for pat, label in OBTAIN_PATTERNS:
@@ -160,6 +183,98 @@ def infer_how_to_obtain(
         "methods": methods[:4],
         "notes": notes[:3],
         "summary": " · ".join(methods[:3]),
+    }
+
+
+def infer_release_status(
+    item: dict[str, Any] | None,
+    was_previously_leaked: bool = False,
+    is_recent_diff: bool = False,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Classify an item or leak as LEAK_ONLY, PLACEHOLDER, PROJECTED (with estimated date), or RELEASED."""
+    ref_today = today or datetime.now(timezone.utc).date()
+
+    if item is None:
+        return {
+            "code": "LEAK_ONLY",
+            "label": "LEAK ONLY (Pre-Release)",
+            "projected": "TBA — not in items.dat yet",
+            "basis": "Detected on CDN / client assets before items.dat entry",
+        }
+
+    name = item.get("name") or ""
+    if item.get("is_null_placeholder") or name.lower().startswith("null_item"):
+        return {
+            "code": "PLACEHOLDER",
+            "label": "RESERVED PLACEHOLDER",
+            "projected": "Upcoming — waiting to be un-nulled",
+            "basis": "Reserved null_item slot in items.dat",
+        }
+
+    info_clean = strip_gt_colors(item.get("info") or "")
+    combined = f"{name}\n{info_clean}"
+    flags = set(item.get("flag_names") or [])
+
+    # 1. Trade-lock date math (Ubisoft uses ~120-day / 4-month refund-fraud trade-locks)
+    tl = RE_TRADE_LOCK.search(info_clean)
+    if tl:
+        m_num = MONTH_NUM.get(tl.group(1).lower())
+        if m_num:
+            try:
+                lock_dt = date(int(tl.group(3)), m_num, int(tl.group(2)))
+                est_rel = lock_dt - timedelta(days=TRADE_LOCK_DAYS)
+                if est_rel > ref_today + timedelta(days=3):
+                    return {
+                        "code": "PROJECTED",
+                        "label": "PROJECTED / PRE-LOADED",
+                        "projected": f"~{est_rel.strftime('%b %d, %Y')} (tradeable {lock_dt.strftime('%b %d, %Y')})",
+                        "basis": "120-day trade-lock projection",
+                    }
+                return {
+                    "code": "RELEASED",
+                    "label": "RELEASED / LIVE" + (" (was leaked)" if was_previously_leaked else ""),
+                    "projected": f"Live (~{est_rel.strftime('%b %Y')}; tradeable {lock_dt.strftime('%b %d, %Y')})",
+                    "basis": "Trade-lock window already active",
+                }
+            except ValueError:
+                pass
+
+    # 2. Explicit Month + Year mentioned in name/lore (e.g. "Royal Grow Pass of January 2027")
+    my = RE_MONTH_YEAR.search(combined)
+    if my:
+        m_name = my.group(1).capitalize()
+        m_num = MONTH_NUM[my.group(1).lower()]
+        yr = int(my.group(2))
+        if (yr, m_num) > (ref_today.year, ref_today.month):
+            return {
+                "code": "PROJECTED",
+                "label": "PROJECTED / PRE-LOADED",
+                "projected": f"{m_name} {yr}",
+                "basis": "Explicit future month/year in item text",
+            }
+        return {
+            "code": "RELEASED",
+            "label": "RELEASED / LIVE" + (" (was leaked)" if was_previously_leaked else ""),
+            "projected": f"Live ({m_name} {yr})",
+            "basis": "Release month reached",
+        }
+
+    # 3. BETA flag on a newly added/un-nulled item without an active release date
+    if "BETA" in flags and is_recent_diff:
+        return {
+            "code": "PROJECTED",
+            "label": "PRE-LOADED (BETA FLAG)",
+            "projected": "Upcoming — flagged BETA in items.dat",
+            "basis": "BETA flag set on newly added item",
+        }
+
+    # 4. Standard live item in items.dat
+    return {
+        "code": "RELEASED",
+        "label": "RELEASED / LIVE" + (" (was leaked)" if was_previously_leaked else ""),
+        "projected": "Live in-game now",
+        "basis": "Active entry in live items.dat",
     }
 
 
@@ -335,6 +450,11 @@ def sort_item_release_batch(
             continue
 
         obtain = infer_how_to_obtain(item, db, gamedata) if item else {"methods": [], "notes": [], "summary": "Unknown"}
+        release_status = infer_release_status(
+            item,
+            was_previously_leaked=was_leaked,
+            is_recent_diff=True,
+        )
         ranked.append({
             "diff_id": r["id"],
             "item_id": int(r["item_id"]),
@@ -345,6 +465,7 @@ def sort_item_release_batch(
             "priority": scored["priority"],
             "reasons": scored["reasons"],
             "was_previously_leaked": was_leaked,
+            "release_status": release_status,
             "obtain": obtain,
             "item": item,
         })
