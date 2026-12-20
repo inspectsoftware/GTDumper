@@ -137,6 +137,9 @@ class IntelligenceHub:
             await self.emit_event(a["severity"], a["category"], a["title"], a["summary"], a.get("payload"))
         return alerts
 
+    async def ingest_cache_upload(self, zip_bytes: bytes) -> dict[str, Any]:
+        return await asyncio.to_thread(self.local.ingest_cache_bundle, zip_bytes)
+
     async def run_telemetry_poll(self) -> dict[str, Any]:
         if self.scan_status["telemetry_running"]:
             return {"ok": True, "skipped": True}

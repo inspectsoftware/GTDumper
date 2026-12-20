@@ -465,25 +465,7 @@ class DiscordBot:
         return await asyncio.to_thread(lambda: image_to_png_bytes(crop_sprite_cell(img, tx, ty, cell_size=cell, scale=scale)))
 
     def find_renderer_xml(self, filename: str) -> Path | None:
-        if not filename:
-            return None
-        clean = Path(filename).name
-        if not clean.lower().endswith(".xml"):
-            clean += ".xml"
-        # Prefer local/extracted cache/GameData/ItemRenderers if newer, else CDN snapshots, else base GameData
-        cands: list[Path] = []
-        cdn_root = self.config.snapshots_dir / "cdn"
-        if cdn_root.exists():
-            cands.extend(cdn_root.glob(f"*/cache/GameData/ItemRenderers/{clean}"))
-        gt = self.hub.local.effective_gt_dir()
-        if gt:
-            for sub in (gt / "cache" / "GameData" / "ItemRenderers" / clean, gt / "GameData" / "ItemRenderers" / clean):
-                if sub.is_file():
-                    cands.append(sub)
-        if not cands:
-            return None
-        cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        return cands[0]
+        return self.hub.local.find_renderer_xml(filename)
 
     def _sync_load_sheet(self, name: str) -> Image.Image | None:
         # Preserve relative path (`game/pets/p_cryvern.rttex`, `interface/large/store_buttons/...`)!

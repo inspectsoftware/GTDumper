@@ -1,7 +1,12 @@
+"""Automatic background pusher: syncs `cache/items.dat` AND live hotfix `cache/` files to Railway."""
+
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import logging
+import zipfile
 from pathlib import Path
 
 import aiohttp
@@ -11,16 +16,96 @@ from ..parsers.gamedata import sha256_file
 
 log = logging.getLogger("gtdumper.push")
 
+HOTFIX_ALLOWED_ROOTS = ("GameData/", "game/", "interface/", "audio/")
+MAX_HOTFIX_FILE_BYTES = 12 * 1024 * 1024
+
+
+def _collect_hotfix_files(cache_dir: Path) -> dict[str, Path]:
+    """Find all syncable hotfix assets inside Growtopia's `cache/` directory."""
+    found: dict[str, Path] = {}
+    if not cache_dir.is_dir():
+        return found
+    for p in sorted(cache_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(cache_dir).as_posix()
+        if not rel.startswith(HOTFIX_ALLOWED_ROOTS):
+            continue
+        if p.stat().st_size > MAX_HOTFIX_FILE_BYTES:
+            continue
+        found[rel] = p
+    return found
+
+
+def _build_cache_delta_zip(cache_dir: Path, prev_hashes: dict[str, str]) -> tuple[bytes | None, dict[str, str]]:
+    """Zip ONLY new or modified hotfix cache files compared to `prev_hashes`."""
+    files = _collect_hotfix_files(cache_dir)
+    new_hashes = dict(prev_hashes)
+    changed: list[tuple[str, Path, str]] = []
+    for rel, path in files.items():
+        try:
+            h = sha256_file(path)
+        except OSError:
+            continue
+        if prev_hashes.get(rel) != h:
+            changed.append((rel, path, h))
+            new_hashes[rel] = h
+
+    if not changed:
+        return None, new_hashes
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for rel, path, _ in changed:
+            try:
+                zf.write(path, arcname=rel)
+            except OSError:
+                continue
+    return buf.getvalue(), new_hashes
+
+
+async def push_cache_once(config: Config, cache_dir: Path, session: aiohttp.ClientSession | None = None) -> dict[str, object]:
+    """Push any new/changed live hotfix files from `cache/` to Railway `/api/ingest/cache-bundle`."""
+    url = config.push_url.rstrip("/") + "/api/ingest/cache-bundle"
+    headers = {"Authorization": f"Bearer {config.ingest_key}"}
+    state_file = config.data_dir / "last_pushed_cache.json"
+    prev_hashes: dict[str, str] = {}
+    if state_file.exists():
+        try:
+            prev_hashes = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception:
+            prev_hashes = {}
+
+    zip_bytes, new_hashes = _build_cache_delta_zip(cache_dir, prev_hashes)
+    if not zip_bytes:
+        return {"ok": True, "skipped": True}
+
+    own_sess = session is None
+    sess = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180))
+    try:
+        async with sess.post(url, data=zip_bytes, headers=headers) as resp:
+            body = await resp.text()
+            if resp.status == 200:
+                state_file.write_text(json.dumps(new_hashes, indent=2), encoding="utf-8")
+                log.info("pushed hotfix cache bundle (%d B): %s", len(zip_bytes), body[:200])
+                return {"ok": True, "bytes": len(zip_bytes), "response": body}
+            log.warning("cache bundle push rejected (HTTP %s): %s", resp.status, body[:300])
+            return {"ok": False, "status": resp.status, "body": body[:300]}
+    finally:
+        if own_sess:
+            await sess.close()
+
 
 async def push_items_forever(config: Config, items_path: Path) -> None:
     url = config.push_url.rstrip("/") + "/api/ingest/items-dat"
     headers = {"Authorization": f"Bearer {config.ingest_key}"}
     state_file = config.data_dir / "last_pushed_items.sha"
     pushed = state_file.read_text(encoding="utf-8").strip() if state_file.exists() else ""
+    cache_dir = items_path.parent
 
-    log.info("items pusher started (watching %s -> %s, last=%s)", items_path, url, pushed[:12] or "none")
+    log.info("items + hotfix pusher started (watching %s -> %s, last=%s)", cache_dir, url, pushed[:12] or "none")
 
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as session:
         while True:
             try:
                 if items_path.exists():
@@ -30,19 +115,21 @@ async def push_items_forever(config: Config, items_path: Path) -> None:
                         await asyncio.sleep(2)
                         data = items_path.read_bytes()
                         sha2 = sha256_file(items_path)
-                        if sha2 != sha1 or len(data) < 6:
-                            await asyncio.sleep(config.local_watch_interval_s)
-                            continue
-                        async with session.post(url, data=data, headers=headers) as resp:
-                            body = await resp.text()
-                            if resp.status == 200:
-                                pushed = sha2
-                                state_file.write_text(pushed, encoding="utf-8")
-                                log.info("pushed items.dat %s: %s", sha2[:12], body)
-                            else:
-                                log.warning("push rejected (HTTP %s): %s", resp.status, body[:300])
+                        if sha2 == sha1 and len(data) >= 6:
+                            async with session.post(url, data=data, headers=headers) as resp:
+                                body = await resp.text()
+                                if resp.status == 200:
+                                    pushed = sha2
+                                    state_file.write_text(pushed, encoding="utf-8")
+                                    log.info("pushed items.dat %s: %s", sha2[:12], body)
+                                else:
+                                    log.warning("push rejected (HTTP %s): %s", resp.status, body[:300])
+
+                # Also sync any new/modified Growtopia hotfix cache assets (ItemRenderers, game/pets, wings, store_buttons!)
+                if cache_dir.is_dir():
+                    await push_cache_once(config, cache_dir, session=session)
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 log.warning("push failed: %s", e)
-            except Exception as e:
-                log.exception("unexpected error in push loop: %s", e)
+            except Exception:
+                log.exception("unexpected error in push loop")
             await asyncio.sleep(config.local_watch_interval_s)

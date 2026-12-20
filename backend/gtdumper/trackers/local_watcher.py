@@ -10,8 +10,10 @@ Ingests & monitors `%LOCALAPPDATA%\\Growtopia`:
 
 from __future__ import annotations
 
+import io
 import shutil
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -41,8 +43,40 @@ class LocalGrowtopiaEngine:
             return self.config.gt_dir
         return latest_extracted_baseline(self.config)
 
+    @property
+    def hotfix_cache_dir(self) -> Path:
+        return self.config.snapshots_dir / "hotfix_cache"
+
+    def find_renderer_xml(self, filename: str) -> Path | None:
+        """Resolve the freshest `ItemRenderers/*.xml`, prioritizing live hotfix_cache over CDN & base DMG."""
+        if not filename:
+            return None
+        clean = Path(filename).name
+        if not clean.lower().endswith(".xml"):
+            clean += ".xml"
+
+        # 1. Live hotfix cache synced from active Growtopia client ALWAYS wins!
+        hf = self.hotfix_cache_dir / "GameData" / "ItemRenderers" / clean
+        if hf.is_file():
+            return hf
+
+        # 2. Local Growtopia cache/GameData, CDN snapshots, and base GameData (pick newest mtime)
+        cands: list[Path] = []
+        gt = self.effective_gt_dir()
+        if gt:
+            for sub in (gt / "cache" / "GameData" / "ItemRenderers" / clean, gt / "GameData" / "ItemRenderers" / clean):
+                if sub.is_file():
+                    cands.append(sub)
+        cdn_root = self.config.snapshots_dir / "cdn"
+        if cdn_root.exists():
+            cands.extend(cdn_root.glob(f"*/cache/GameData/ItemRenderers/{clean}"))
+        if not cands:
+            return None
+        cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return cands[0]
+
     def resolve_sheet_path(self, sheet_name: str, prefer_cdn: bool = True) -> Path | None:
-        """Resolve the freshest `.rttex` sheet across downloaded CDN buckets & local/extracted baselines.
+        """Resolve the freshest `.rttex` sheet across live hotfix cache, downloaded CDN buckets & local/extracted baselines.
 
         Supports both flat basenames (`tiles_page18.rttex`) and relative paths
         (`game/pets/p_cryvern.rttex`, `interface/large/store_buttons/store_buttons44.rttex`).
@@ -56,6 +90,23 @@ class LocalGrowtopiaEngine:
             rel = rel[6:]
         clean = Path(rel).name
         has_subdir = "/" in rel
+
+        # 0. Live hotfix cache pushed from active Growtopia client ALWAYS takes top priority!
+        hf = self.hotfix_cache_dir
+        if hf.exists():
+            hf_cands: list[Path] = []
+            if has_subdir:
+                hf_cands.append(hf / rel)
+            hf_cands.extend([
+                hf / "game" / clean,
+                hf / "game" / "pets" / clean,
+                hf / "interface" / "large" / "store_buttons" / clean,
+                hf / "interface" / "large" / clean,
+                hf / "interface" / clean,
+            ])
+            for cand in hf_cands:
+                if cand.is_file():
+                    return cand
 
         if prefer_cdn:
             cdn_root = self.config.snapshots_dir / "cdn"
@@ -107,6 +158,11 @@ class LocalGrowtopiaEngine:
         if rel.lower().startswith("cache/"):
             rel = rel[6:]
         clean = Path(rel).name
+        hf = self.hotfix_cache_dir
+        if hf.exists():
+            for cand in (hf / rel, hf / "audio" / clean):
+                if cand.is_file():
+                    return cand
         cdn_root = self.config.snapshots_dir / "cdn"
         if cdn_root.exists():
             for pat in (f"*/cache/{rel}", f"*/cache/audio/{clean}", f"*/audio/{clean}"):
@@ -285,8 +341,9 @@ class LocalGrowtopiaEngine:
                         })
                 self._last_tribute_sha = tsha
 
-        # 3. GameData semantic scan (in-memory for fast UI queries)
-        self.gamedata_snapshot = scan_gamedata_root(gt)
+        # 3. GameData semantic scan (overlay live hotfix_cache if present!)
+        hf_overlay = self.hotfix_cache_dir if self.hotfix_cache_dir.is_dir() else None
+        self.gamedata_snapshot = scan_gamedata_root(gt, cache_overlay=hf_overlay)
 
         # 4. Growtopia.exe binary report
         exe_path = gt / "Growtopia.exe"
@@ -316,3 +373,34 @@ class LocalGrowtopiaEngine:
             "alerts": alerts,
             "synced_at": time.time(),
         }
+
+    def ingest_cache_bundle(self, zip_bytes: bytes) -> dict[str, Any]:
+        """Unpack pushed Growtopia live hotfix `cache/` files into `hotfix_cache/` and refresh GameData."""
+        allowed_roots = ("GameData/", "game/", "interface/", "audio/")
+        hf = self.hotfix_cache_dir
+        hf.mkdir(parents=True, exist_ok=True)
+        updated: list[str] = []
+
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = info.filename.replace("\\", "/").lstrip("/")
+                if ".." in rel.split("/") or not rel.startswith(allowed_roots):
+                    continue
+                if info.file_size > 25 * 1024 * 1024:
+                    continue
+                dest = (hf / rel).resolve()
+                if not str(dest).startswith(str(hf.resolve())):
+                    continue
+                raw = zf.read(info.filename)
+                if dest.is_file() and dest.stat().st_size == len(raw) and dest.read_bytes() == raw:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(raw)
+                updated.append(rel)
+
+        gt = self.effective_gt_dir()
+        if gt and gt.exists():
+            self.gamedata_snapshot = scan_gamedata_root(gt, cache_overlay=hf)
+        return {"ok": True, "updated_count": len(updated), "updated": updated[:40]}

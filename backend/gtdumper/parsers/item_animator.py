@@ -91,9 +91,46 @@ WEARABLE_RULES: set[str] = {
     "RenderFrontArm",
     "RenderHandItem",
     "RenderFrontpack",
-    "RenderTransform",
     "RenderInFront",
 }
+
+ALT_FORM_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("dark", "DARK"),
+    ("light", "LIGHT"),
+    ("onground", "GROUND"),
+    ("noneonground", "GROUND"),
+    ("onhover", "HOVER"),
+    ("noneonhover", "HOVER"),
+    ("inair", "AIR"),
+    ("swim", "SWIM"),
+    ("sit", "SIT"),
+    ("sleep", "SLEEP"),
+    ("low", "LOW"),
+    ("medium", "MEDIUM"),
+    ("high", "HIGH"),
+    ("closed", "CLOSED"),
+    ("open", "OPEN"),
+)
+
+
+def _extract_variant_from_stopif(node: ET.Element) -> str:
+    """Detect style/variant guards like `<StopIf><CompareCustomVariable VariableNameToCompare='Cape_Flowing'>false</CompareCustomVariable></StopIf>`."""
+    for ch in node:
+        if ch.tag != "StopIf":
+            continue
+        for cmp in ch.findall("CompareCustomVariable"):
+            val = (cmp.text or "").strip().lower()
+            vname = (cmp.attrib.get("VariableNameToCompare") or "").strip()
+            if val == "false" and vname:
+                low = vname.lower()
+                if any(skip in low for skip in ("visible", "none", "hide", "disable", "has_", "is_")):
+                    continue
+                # Normalize `Cape_Flowing` -> `Flowing`, `Feathered_BL` -> `Feathered`
+                clean = re.sub(r"^(?:cape|wing|wings|fist|aura|style|variant)_", "", vname, flags=re.I)
+                clean = re.sub(r"_(?:bl|br|tl|tr|l|r|left|right|top|bottom|front|back)$", "", clean, flags=re.I)
+                if len(clean) >= 3:
+                    return clean.upper()[:14]
+    return ""
 
 
 def _parse_int_pair(text: str | None, default: tuple[int, int] = (0, 0)) -> tuple[int, int]:
@@ -265,12 +302,13 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
             if k:
                 render_options[k] = (s.text or "").strip()
 
-    # 4. Collect RenderRules: walk recursively so <Group onState="..."> propagates to SpriteRender & ParticleSystemUpdate!
+    # 4. Collect RenderRules: walk recursively propagating <Group onState="..."> AND <StopIf> style/variant guards!
     render_layers: list[dict[str, Any]] = []
     ps_stage_from_rules: dict[str, tuple[str, str]] = {}
     rr = root.find("RenderRules")
     if rr is not None:
-        def _walk_rule(node: ET.Element, rtag: str, inherited_state: str = "") -> None:
+        def _walk_rule(node: ET.Element, rtag: str, inherited_state: str = "", inherited_variant: str = "") -> None:
+            local_variant = _extract_variant_from_stopif(node) or inherited_variant
             for ch in node:
                 cur_state = ch.attrib.get("onState") or ch.attrib.get("onAction") or inherited_state
                 if ch.tag == "ParticleSystemUpdate":
@@ -283,7 +321,6 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
                         fx, fy = _parse_int_pair(ch.attrib.get("flip"), (0, 0))
                         ox, oy = _parse_int_pair(ch.attrib.get("offset"), (0, 0))
                         sx, sy = _parse_float_pair(ch.attrib.get("scale"), (1.0, 1.0))
-                        # Prefer alignmentRight (character facing right — standard showcase view), then alignment, then alignmentLeft
                         align = (
                             ch.attrib.get("alignmentRight")
                             or ch.attrib.get("alignment")
@@ -300,12 +337,13 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
                             "scale": (max(0.25, min(2.5, sx)), max(0.25, min(2.5, sy))),
                             "on_state": cur_state,
                             "alignment": align,
+                            "variant": local_variant,
                         })
-                else:
-                    _walk_rule(ch, rtag, cur_state)
+                elif ch.tag != "StopIf":
+                    _walk_rule(ch, rtag, cur_state, local_variant)
 
         for rule in rr:
-            _walk_rule(rule, rule.tag, rule.attrib.get("onState", ""))
+            _walk_rule(rule, rule.tag, rule.attrib.get("onState", ""), "")
     render_layers.sort(key=lambda ly: ly["order"])
 
     # 5. ParticleSystems (enriched with RenderRules stage triggers!)
@@ -620,14 +658,17 @@ def _render_showcase_board_gif(
     num_frames: int = 12,
     frame_ms: int = 125,
 ) -> bytes:
-    """Assemble sorted stage panels into ONE crisp, dark-obsidian, watermarked looping GIF."""
+    """Assemble sorted stage panels into ONE crisp, dark-obsidian, watermarked looping GIF (up to 9 panels)."""
+    stages = stages[:9]
     n = len(stages)
     if n <= 3:
         cols, rows = n, 1
     elif n == 4:
         cols, rows = 2, 2
-    else:
+    elif n <= 6:
         cols, rows = 3, 2
+    else:
+        cols, rows = 3, 3
 
     panel_w = 176
     panel_h = 148
@@ -696,9 +737,10 @@ def _render_showcase_board_gif(
             img_frame, sub_label = st["render"](f_idx, num_frames, panel_w, panel_h)
             frame.alpha_composite(img_frame, (px, py))
             lbl = sub_label or st["label"]
-            lw, lh = _text_size(d, lbl, f_lbl)
+            bb = d.textbbox((0, 0), lbl, font=f_lbl)
+            lw, lh = bb[2] - bb[0], bb[3] - bb[1]
             accent = st.get("accent", (195, 210, 228, 225))
-            d.text((px + (cell_w - lw) // 2, py + panel_h + (label_h - lh) // 2), lbl, font=f_lbl, fill=accent)
+            d.text((px + (cell_w - lw) // 2 - bb[0], py + panel_h + (label_h - lh) // 2 - bb[1]), lbl, font=f_lbl, fill=accent)
         gif_frames.append(frame.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=255))
 
     buf = io.BytesIO()
@@ -744,20 +786,38 @@ def render_renderer_gif(
             "scale": (1.0, 1.0),
             "on_state": "",
             "alignment": "CENTER",
+            "variant": "",
         }]
     primary_names = {ly["sprite"] for ly in primary_layers}
+
+    # Partition layers cleanly by form/version so Pet, Transform, Style Variants & Wearable NEVER hide each other!
+    wearable_layers = [ly for ly in primary_layers if ly["rule"] not in ("RenderPet", "RenderTransform")]
+    pet_layers = [ly for ly in primary_layers if ly["rule"] == "RenderPet"]
+    transform_layers = [ly for ly in primary_layers if ly["rule"] == "RenderTransform"]
+    # When a sprite only exists in RenderPet AND RenderChestItem with mutually exclusive onState (Slayer7sNevermore), don't duplicate it!
+    if pet_layers and wearable_layers:
+        pet_sps = {ly["sprite"] for ly in pet_layers}
+        wear_sps = {ly["sprite"] for ly in wearable_layers}
+        if pet_sps == wear_sps:
+            pet_layers = []
+
+    has_dual_pet = bool(wearable_layers and pet_layers)
+    has_transform = bool(transform_layers)
+    base_layers = wearable_layers or primary_layers
+
+    # Detect customizable multi-style variants (`InfinityCAPE.xml`, `WingsOfInfinity.xml`, etc.)
+    variant_names = list(dict.fromkeys(ly.get("variant", "") for ly in base_layers if ly.get("variant")))
+    has_variants = len(variant_names) >= 2
 
     sheet_cache: dict[str, Image.Image | None] = {}
 
     def get_sheet(file_ref: str) -> Image.Image | None:
-        # Preserve relative subdirectory path (e.g. `game/pets/p_cryvern.rttex`)!
         clean_ref = file_ref.strip().replace("\\", "/").lstrip("/")
         key = clean_ref.lower()
         if key not in sheet_cache:
             sheet_cache[key] = load_sheet(clean_ref)
         return sheet_cache[key]
 
-    # Prepare optional items.dat sprite fallback (covers XMLs like KuwiisTutelar with empty fileName)
     fallback_img: Image.Image | None = None
     if fallback_item and fallback_item.get("texture"):
         fb_sh = get_sheet(str(fallback_item["texture"]))
@@ -778,7 +838,6 @@ def render_renderer_gif(
         fx, fy = frame_xy if frame_xy is not None else sp["frame"]
         return _crop_rect(sh, fx, fy, sp["tw"], sp["th"])
 
-    # Index animations by sprite name & by category
     anim_by_sprite: dict[str, list[dict[str, Any]]] = {}
     for a in animations:
         anim_by_sprite.setdefault(a["sprite"], []).append(a)
@@ -799,20 +858,29 @@ def render_renderer_gif(
         and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("punch.yes", "a_punch", "attack", "fire", "shoot"))
         and "punch.no" not in a["play_on_state"].lower()
     ]
-    # Any other multi-frame primary anims go into idle/move
     other_primary = [a for a in animations if a["sprite"] in primary_names and a not in idle_anims and a not in move_anims and a not in punch_anims]
     if not idle_anims and other_primary:
         idle_anims = other_primary
 
-    # Partition particles cleanly into PUNCH, VFX, and BREAK
+    # Detect alternate form/mode states (e.g. AnomalyAura Dark vs Light; CloakofChaos Ground vs Hover; Beatmaster Low/Med/High)
+    alt_form_anims: dict[str, list[dict[str, Any]]] = {}
+    for a in animations:
+        if a["sprite"] not in primary_names:
+            continue
+        ps_low = (a["play_on_state"] or "").lower()
+        for kw, lbl in ALT_FORM_KEYWORDS:
+            if kw in ps_low:
+                alt_form_anims.setdefault(lbl, []).append(a)
+                break
+    # Only promote alt forms if >= 2 distinct forms exist (e.g., DARK + LIGHT or GROUND + HOVER)
+    has_alt_forms = len(alt_form_anims) >= 2 and not has_variants
+
     punch_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "PUNCH"]
     vfx_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "VFX"]
     break_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "BREAK"]
 
     stages: list[dict[str, Any]] = []
 
-    # -------- STAGE 1: IDLE / EQUIP (+ Blink / Glow Pulse) --------
-    # Group simultaneous animations per sprite so multi-sprite items (e.g. dragon + wings!) animate together!
     idle_by_sp: dict[str, list[tuple[tuple[int, int], str]]] = {}
     idle_anims_sorted = sorted(
         idle_anims,
@@ -829,35 +897,118 @@ def render_renderer_gif(
             for fxy in a["frames"]:
                 bucket.append((fxy, f"IDLE · {lbl}" if lbl not in ("IDLE", "EQUIP") else lbl))
 
-    def render_idle(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
-        phase = f_idx / max(1, total)
-        ov: dict[str, tuple[int, int]] = {}
-        sub = "IDLE"
-        for spn, seq in idle_by_sp.items():
-            fxy, s_lbl = seq[f_idx % len(seq)]
-            ov[spn] = fxy
-            if sub == "IDLE" and s_lbl != "IDLE":
-                sub = s_lbl
-        im = _compose_layers_onto_tile(
-            primary_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, fallback_img=fallback_img
-        )
-        return im, sub
+    # -------- STAGE GROUP A: CUSTOMIZABLE MULTI-STYLE VARIANTS (Cloak of Infinity, Wings of Infinity, etc.) --------
+    if has_variants:
+        shared_ly = [ly for ly in base_layers if not ly.get("variant")]
+        for vname in variant_names[:4]:
+            v_layers = shared_ly + [ly for ly in base_layers if ly.get("variant") == vname]
+            def _make_var_renderer(v_ly: list[dict[str, Any]], v_lbl: str):
+                def _r(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+                    phase = f_idx / max(1, total)
+                    ov = {spn: seq[f_idx % len(seq)][0] for spn, seq in idle_by_sp.items()}
+                    im = _compose_layers_onto_tile(v_ly, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, fallback_img=fallback_img)
+                    return im, f"STYLE · {v_lbl}"
+                return _r
+            stages.append({"label": f"STYLE · {vname}", "accent": (160, 225, 255, 230), "render": _make_var_renderer(v_layers, vname)})
 
-    stages.append({"label": "IDLE", "accent": (160, 225, 255, 230), "render": render_idle})
+    # -------- STAGE GROUP B: ALTERNATE FORM STATES (Dark/Light, Ground/Hover, Low/Med/High) --------
+    elif has_alt_forms:
+        for flbl, fanims in list(alt_form_anims.items())[:4]:
+            f_by_sp: dict[str, list[tuple[int, int]]] = {}
+            for a in fanims:
+                for fxy in a["frames"]:
+                    f_by_sp.setdefault(a["sprite"], []).append(fxy)
+            f_state_tokens = {a["play_on_state"].lower() for a in fanims if a["play_on_state"]}
+            # Keep layers that either have no on_state OR match one of this form's states
+            f_layers = [
+                ly for ly in base_layers
+                if not ly.get("on_state") or any(st in ly["on_state"].lower() or ly["on_state"].lower() in st for st in f_state_tokens)
+            ] or base_layers
+            def _make_form_renderer(fl: list[dict[str, Any]], fsp: dict[str, list[tuple[int, int]]], lbl_f: str):
+                def _r(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+                    phase = f_idx / max(1, total)
+                    ov = {spn: seq[f_idx % len(seq)] for spn, seq in fsp.items()}
+                    im = _compose_layers_onto_tile(fl, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, fallback_img=fallback_img)
+                    return im, f"FORM · {lbl_f}"
+                return _r
+            stages.append({"label": f"FORM · {flbl}", "accent": (160, 225, 255, 230), "render": _make_form_renderer(f_layers, f_by_sp, flbl)})
 
-    # -------- STAGE 2: MOVE / JUMP / DANCE (when present) --------
+    # -------- STAGE GROUP C: STANDARD WEARABLE / IDLE PANEL (separated cleanly from Pet & Transform!) --------
+    else:
+        wear_label = "WINGS / WEARABLE" if has_dual_pet else ("NORMAL FORM" if has_transform else "IDLE")
+        def render_idle(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+            phase = f_idx / max(1, total)
+            ov: dict[str, tuple[int, int]] = {}
+            sub = wear_label
+            for spn, seq in idle_by_sp.items():
+                fxy, s_lbl = seq[f_idx % len(seq)]
+                ov[spn] = fxy
+                if wear_label == "IDLE" and sub == "IDLE" and s_lbl != "IDLE":
+                    sub = s_lbl
+            im = _compose_layers_onto_tile(
+                base_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, fallback_img=fallback_img
+            )
+            return im, sub
+
+        stages.append({"label": wear_label, "accent": (160, 225, 255, 230), "render": render_idle})
+
+    # -------- DEDICATED PET FORM PANEL (when item has BOTH wearable AND floating companion pet!) --------
+    if has_dual_pet:
+        pet_sps_set = {ly["sprite"] for ly in pet_layers}
+        pet_idle_anims = [a for a in idle_anims if a["sprite"] in pet_sps_set] or [a for a in animations if a["sprite"] in pet_sps_set]
+        pet_seq_by_sp: dict[str, list[tuple[int, int]]] = {}
+        for a in pet_idle_anims:
+            if "punch.yes" in (a["play_on_state"] or "").lower() and len(pet_idle_anims) > 1:
+                continue
+            for fxy in a["frames"]:
+                pet_seq_by_sp.setdefault(a["sprite"], []).append(fxy)
+
+        def render_pet_form(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+            phase = f_idx / max(1, total)
+            ov = {spn: seq[f_idx % len(seq)] for spn, seq in pet_seq_by_sp.items()}
+            im = _compose_layers_onto_tile(pet_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale)
+            bob = int(round(math.sin(phase * math.tau) * 4))
+            shifted = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+            shifted.alpha_composite(im, (0, max(-8, min(8, bob))))
+            return shifted, "PET FORM"
+
+        stages.append({"label": "PET FORM", "accent": (125, 211, 252, 235), "render": render_pet_form})
+
+    # -------- DEDICATED TRANSFORM / MORPH FORM PANEL (BoneBike, MaverickArmor, Edward, etc.) --------
+    if has_transform:
+        tf_sps_set = {ly["sprite"] for ly in transform_layers}
+        tf_anims = [a for a in animations if a["sprite"] in tf_sps_set]
+        tf_seq_by_sp: dict[str, list[tuple[int, int]]] = {}
+        for a in tf_anims:
+            for fxy in a["frames"]:
+                tf_seq_by_sp.setdefault(a["sprite"], []).append(fxy)
+
+        def render_transform_form(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+            phase = f_idx / max(1, total)
+            ov = {spn: seq[f_idx % len(seq)] for spn, seq in tf_seq_by_sp.items()}
+            im = _compose_layers_onto_tile(transform_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale)
+            return im, "TRANSFORM FORM"
+
+        stages.append({"label": "TRANSFORM FORM", "accent": (216, 180, 254, 235), "render": render_transform_form})
+
+    # -------- STAGE: MOVE / JUMP / DANCE (when present) --------
     if move_anims:
         move_by_sp: dict[str, list[tuple[tuple[int, int], str]]] = {}
         for a in move_anims:
             lbl = (a["play_on_state"].split(".")[-1] or a["name"].replace("a_", "")).upper()[:14]
             for fxy in a["frames"]:
                 move_by_sp.setdefault(a["sprite"], []).append((fxy, lbl))
+        # Render the layer set whose sprites actually have move_anims (so Cryvern's wings flap cleanly in MOVE · JUMP!)
+        move_sps_set = set(move_by_sp.keys())
+        move_layers = [ly for ly in base_layers if ly["sprite"] in move_sps_set] or base_layers
+        if has_variants and variant_names:
+            shared_ly = [ly for ly in move_layers if not ly.get("variant")]
+            move_layers = shared_ly + [ly for ly in move_layers if ly.get("variant") == variant_names[0]]
 
         def render_move(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
             phase = f_idx / max(1, total)
             ov: dict[str, tuple[int, int]] = {}
             sub = "MOVE"
-            # Keep idle-looping companion sprites (like flying dragon) animating while wings flap!
             for spn, seq in idle_by_sp.items():
                 ov[spn] = seq[f_idx % len(seq)][0]
             for spn, seq in move_by_sp.items():
@@ -865,7 +1016,7 @@ def render_renderer_gif(
                 ov[spn] = fxy
                 sub = s_lbl
             im = _compose_layers_onto_tile(
-                primary_layers, sprites, grab, ov, pulse_sprites, phase, "MOVE", pw, ph, scale, fallback_img=fallback_img
+                move_layers, sprites, grab, ov, pulse_sprites, phase, "MOVE", pw, ph, scale, fallback_img=fallback_img
             )
             bob = int(round(math.sin(phase * math.tau) * 5))
             shifted = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
@@ -874,12 +1025,21 @@ def render_renderer_gif(
 
         stages.append({"label": "MOVE / ACTION", "accent": (134, 239, 172, 230), "render": render_move})
 
-    # -------- STAGE 3: PUNCH / ACTION + PUNCH VFX (when present) --------
+    # -------- STAGE: PUNCH / ACTION + PUNCH VFX (when present) --------
     if punch_anims or punch_ps:
         punch_by_sp: dict[str, list[tuple[int, int]]] = {}
         for a in punch_anims:
             for fxy in a["frames"]:
                 punch_by_sp.setdefault(a["sprite"], []).append(fxy)
+        # If the pet itself performs the punch (e.g. Cryvern breathing frost!), showcase the pet firing cleanly!
+        punch_actor_layers = (
+            pet_layers
+            if (has_dual_pet and any(ly["sprite"] in punch_by_sp for ly in pet_layers))
+            else base_layers
+        )
+        if has_variants and variant_names:
+            shared_ly = [ly for ly in punch_actor_layers if not ly.get("variant")]
+            punch_actor_layers = shared_ly + [ly for ly in punch_actor_layers if ly.get("variant") == variant_names[0]]
 
         def render_punch(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
             phase = f_idx / max(1, total)
@@ -891,7 +1051,7 @@ def render_renderer_gif(
             tile = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
             item_box_w = int(pw * 0.65) if punch_ps else pw
             item_img = _compose_layers_onto_tile(
-                primary_layers, sprites, grab, ov, pulse_sprites, phase, "PUNCH", item_box_w, ph, scale, fallback_img=fallback_img
+                punch_actor_layers, sprites, grab, ov, pulse_sprites, phase, "PUNCH", item_box_w, ph, scale, fallback_img=fallback_img
             )
             tile.alpha_composite(item_img, (0, 0))
 
@@ -1009,9 +1169,9 @@ def render_renderer_gif(
 
         stages.append({"label": "BREAK / HIT FX", "accent": (251, 113, 133, 235), "render": render_break})
 
-    # Only produce a GIF if we actually have animation or multiple stages (> 1 visual state/effect)
+    # Only produce a GIF if we actually have animation or multiple forms/stages (> 1 panel)
     has_idle_multi = any(len(seq) > 1 for seq in idle_by_sp.values())
-    has_anim_frames = has_idle_multi or bool(move_anims) or bool(punch_anims) or bool(punch_ps) or bool(vfx_ps) or bool(break_ps) or bool(pulse_sprites)
+    has_anim_frames = len(stages) > 1 or has_idle_multi or bool(move_anims) or bool(punch_anims) or bool(punch_ps) or bool(vfx_ps) or bool(break_ps) or bool(pulse_sprites)
     if not has_anim_frames:
         return None
 
