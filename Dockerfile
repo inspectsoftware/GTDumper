@@ -8,7 +8,7 @@ RUN bun run build
 FROM python:3.13-slim
 WORKDIR /app
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends 7zip \
+    && apt-get install -y --no-install-recommends 7zip fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 COPY backend/requirements.txt backend/requirements.txt
 RUN pip install --no-cache-dir -r backend/requirements.txt

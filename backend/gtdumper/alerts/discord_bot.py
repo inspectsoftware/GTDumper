@@ -20,6 +20,7 @@ from ..parsers.item_animator import (
     summarize_item_effects,
 )
 from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
+from ..parsers.watermark import watermark_png_bytes
 from .priority_sorter import (
     infer_how_to_obtain,
     infer_release_status,
@@ -181,12 +182,23 @@ class DiscordBot:
 
     async def api(self, method: str, path: str, payload: Any = None, files: Files | None = None) -> Any:
         assert self.session is not None
+        # Watermark every PNG attachment automatically (GIFs are natively watermarked per-frame in item_animator)
+        wm_files: Files | None = None
+        if files:
+            wm_files = []
+            for name, blob, ctype in files:
+                if ctype == "image/png":
+                    try:
+                        blob = await asyncio.to_thread(watermark_png_bytes, blob)
+                    except Exception as exc:
+                        log.warning("watermark failed for %s: %s", name, exc)
+                wm_files.append((name, blob, ctype))
         for _ in range(8):
             kwargs: dict[str, Any] = {}
-            if files:
+            if wm_files:
                 form = aiohttp.FormData()
                 form.add_field("payload_json", json.dumps(payload), content_type="application/json")
-                for i, (name, blob, ctype) in enumerate(files):
+                for i, (name, blob, ctype) in enumerate(wm_files):
                     form.add_field(f"files[{i}]", blob, filename=name, content_type=ctype)
                 kwargs["data"] = form
             elif payload is not None:

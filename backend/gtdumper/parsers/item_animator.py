@@ -21,6 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .rttex import crop_sprite_cell, guess_cell_size
+from .watermark import apply_watermark
 
 STAGE_LABELS: dict[str, str] = {
     "OnPunchStart": "Punch FX",
@@ -239,15 +240,18 @@ def _is_non_empty(img: Image.Image, min_pixels: int = 10) -> bool:
     return int(np.count_nonzero(arr[:, :, 3] > 8)) >= min_pixels
 
 
-def _encode_gif(frames: list[Image.Image], durations_ms: list[int]) -> bytes:
+def _encode_gif(frames: list[Image.Image], durations_ms: list[int], watermark: bool = True) -> bytes:
     """Encode a list of RGBA PIL frames onto a crisp dark canvas as an infinite-loop GIF."""
     if not frames:
         raise ValueError("No frames to encode")
     bg_color = (12, 16, 24, 255)
     prepared: list[Image.Image] = []
     for fr in frames:
-        canvas = Image.new("RGBA", fr.size, bg_color)
-        canvas.alpha_composite(fr)
+        if watermark:
+            canvas = apply_watermark(fr, is_gif_frame=True)
+        else:
+            canvas = Image.new("RGBA", fr.size, bg_color)
+            canvas.alpha_composite(fr)
         prepared.append(canvas.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=255))
 
     buf = io.BytesIO()
