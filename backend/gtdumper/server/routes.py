@@ -337,7 +337,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
                 if ing:
                     if ing.get("texture") and hub.local.resolve_sheet_path(ing["texture"]) is None:
                         await hub.ensure_cdn_sheet(ing["texture"])
-                    im_ing = await asyncio.to_thread(_load_official_icon, ing, _load_sh, None)
+                    im_ing = await asyncio.to_thread(_load_official_icon, ing, _load_sh)
                     recipe_ings.append((ing["name"], im_ing))
                 else:
                     recipe_ings.append((f"#{rid}", None))
