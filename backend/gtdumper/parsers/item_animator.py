@@ -540,7 +540,7 @@ def _aligned_top_left(ox: int, oy: int, w: int, h: int, alignment: str) -> tuple
     return x0, y0
 
 
-def _compose_layers_onto_tile(
+def _compose_layers_native(
     layers: list[dict[str, Any]],
     sprites: dict[str, dict[str, Any]],
     grab: Callable[[str, tuple[int, int] | None], Image.Image | None],
@@ -548,17 +548,17 @@ def _compose_layers_onto_tile(
     pulse_sprites: set[str],
     phase: float,
     mode: str,
-    tile_w: int,
-    tile_h: int,
-    scale: int,
     fallback_img: Image.Image | None = None,
-) -> Image.Image:
-    """Render an item's RenderRules layers cleanly centered inside a showcase tile."""
+) -> tuple[Image.Image, int, int, tuple[int, int, int, int]] | None:
+    """Compose active RenderRules layers in native Growtopia world coordinates.
+
+    Returns `(comp_img, min_x, min_y, world_visible_bbox)` where `world_visible_bbox`
+    is `(wx0, wy0, wx1, wy1)` of actual non-empty pixels in world space.
+    """
     active = [ly for ly in layers if _layer_matches_mode(ly, mode)]
     if not active:
         active = layers[:3]
 
-    # Deduplicate same sprite appearing in mutually-exclusive RenderPet vs wearable rules (e.g. Slayer7sNevermore)
     seen_pet_wearable: dict[str, str] = {}
     deduped: list[dict[str, Any]] = []
     for ly in active:
@@ -573,7 +573,6 @@ def _compose_layers_onto_tile(
     has_wearable = any(ly["rule"] in WEARABLE_RULES for ly in active)
     has_pet = any(ly["rule"] == "RenderPet" for ly in active)
 
-    # Check if a sprite appears BOTH unflipped and flipped WITHOUT explicit alignment (older wing XMLs)
     sprite_flips: dict[str, set[bool]] = {}
     for ly in active:
         sprite_flips.setdefault(ly["sprite"], set()).add(bool(ly["flip_x"]))
@@ -602,11 +601,9 @@ def _compose_layers_onto_tile(
         ox, oy = ly["offset"]
         align = ly.get("alignment") or "CENTER"
 
-        # If both a floating companion pet AND wearable item exist (e.g., iCZE's Cryvern), place pet neatly beside it!
         if has_wearable and has_pet and ly["rule"] == "RenderPet" and ox == 0 and oy == 0:
             ox, oy = 74, -22
 
-        # Fallback symmetrical spread ONLY when mirrored wing pair lacks explicit LEFT/RIGHT alignment & offset
         if len(sprite_flips.get(sname, set())) == 2 and align == "CENTER" and ox == 0:
             ox = (-sp_img.width // 2 + 2) if not ly["flip_x"] else (sp_img.width // 2 - 2)
 
@@ -617,7 +614,7 @@ def _compose_layers_onto_tile(
         if fallback_img is not None and _is_non_empty(fallback_img, min_pixels=4):
             drawn = [(fallback_img, 0, 0)]
         else:
-            return Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
+            return None
 
     min_x = min(x0 for _, x0, _ in drawn)
     max_x = max(x0 + im.width for im, x0, _ in drawn)
@@ -630,23 +627,92 @@ def _compose_layers_onto_tile(
     for im, x0, y0 in drawn:
         comp.alpha_composite(im, (x0 - min_x, y0 - min_y))
 
-    # Tight-crop to actual visible non-empty pixels (+2px pad) so transparent 64x64 cell margins never shrink the art!
-    vis_box = comp.getbbox()
-    if vis_box:
-        x0_v = max(0, vis_box[0] - 2)
-        y0_v = max(0, vis_box[1] - 2)
-        x1_v = min(comp.width, vis_box[2] + 2)
-        y1_v = min(comp.height, vis_box[3] + 2)
-        comp = comp.crop((x0_v, y0_v, x1_v, y1_v))
-        bw, bh = comp.size
+    vis = comp.getbbox()
+    if not vis:
+        return None
+    world_vis = (min_x + vis[0], min_y + vis[1], min_x + vis[2], min_y + vis[3])
+    return comp, min_x, min_y, world_vis
 
-    # Fit cleanly inside tile_w x tile_h using crisp integer nearest-neighbor scaling
-    fit_scale = min(scale, max(1, (tile_w - 16) // max(1, bw)), max(1, (tile_h - 16) // max(1, bh)))
-    if bw * fit_scale > tile_w - 8 or bh * fit_scale > tile_h - 8:
-        ratio = min((tile_w - 8) / max(1, bw), (tile_h - 8) / max(1, bh))
-        scaled = comp.resize((max(4, int(bw * ratio)), max(4, int(bh * ratio))), Image.Resampling.NEAREST)
+
+def _compute_locked_bounds(
+    layers: list[dict[str, Any]],
+    sprites: dict[str, dict[str, Any]],
+    grab: Callable[[str, tuple[int, int] | None], Image.Image | None],
+    override_frames: list[dict[str, tuple[int, int]]],
+    mode: str,
+    fallback_img: Image.Image | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Compute ONE stable union world bounding box across all animation frames of a panel.
+
+    Eliminates per-frame zoom popping (e.g. 2x <-> 1x when wings spread) and anchor jitter!
+    """
+    ux0 = uy0 = 10**9
+    ux1 = uy1 = -(10**9)
+    seen_ov: set[tuple[tuple[str, tuple[int, int]], ...]] = set()
+    samples = override_frames or [{}]
+    for ov in samples:
+        sig = tuple(sorted(ov.items()))
+        if sig in seen_ov:
+            continue
+        seen_ov.add(sig)
+        res = _compose_layers_native(layers, sprites, grab, ov, set(), 0.0, mode, fallback_img=fallback_img)
+        if res is None:
+            continue
+        _, _, _, (wx0, wy0, wx1, wy1) = res
+        ux0 = min(ux0, wx0)
+        uy0 = min(uy0, wy0)
+        ux1 = max(ux1, wx1)
+        uy1 = max(uy1, wy1)
+    if ux0 >= ux1 or uy0 >= uy1:
+        return None
+    return (ux0 - 2, uy0 - 2, ux1 + 2, uy1 + 2)
+
+
+def _compose_layers_onto_tile(
+    layers: list[dict[str, Any]],
+    sprites: dict[str, dict[str, Any]],
+    grab: Callable[[str, tuple[int, int] | None], Image.Image | None],
+    overrides: dict[str, tuple[int, int]],
+    pulse_sprites: set[str],
+    phase: float,
+    mode: str,
+    tile_w: int,
+    tile_h: int,
+    scale: int,
+    fallback_img: Image.Image | None = None,
+    locked_bounds: tuple[int, int, int, int] | None = None,
+) -> Image.Image:
+    """Render an item's RenderRules layers cleanly centered inside a showcase tile with locked scale & anchor."""
+    native = _compose_layers_native(layers, sprites, grab, overrides, pulse_sprites, phase, mode, fallback_img=fallback_img)
+    if native is None:
+        return Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
+    comp, min_x, min_y, (wx0, wy0, wx1, wy1) = native
+
+    if locked_bounds is not None:
+        bx0, by0, bx1, by1 = locked_bounds
     else:
-        scaled = comp.resize((bw * fit_scale, bh * fit_scale), Image.Resampling.NEAREST)
+        bx0, by0, bx1, by1 = wx0 - 2, wy0 - 2, wx1 + 2, wy1 + 2
+
+    bw = max(1, bx1 - bx0)
+    bh = max(1, by1 - by0)
+    framed = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    dx = min_x - bx0
+    dy = min_y - by0
+    # Safe paste if a frame slightly exceeds locked bounds
+    sx0 = max(0, -dx)
+    sy0 = max(0, -dy)
+    sx1 = min(comp.width, bw - dx)
+    sy1 = min(comp.height, bh - dy)
+    if sx1 > sx0 and sy1 > sy0:
+        framed.alpha_composite(comp.crop((sx0, sy0, sx1, sy1)), (max(0, dx), max(0, dy)))
+
+    # Constant crisp nearest-neighbor scaling inside tile_w x tile_h
+    fit_scale = min(scale, max(1, (tile_w - 6) // bw), max(1, (tile_h - 6) // bh))
+    if bw * fit_scale > tile_w - 6 or bh * fit_scale > tile_h - 6:
+        ratio = min((tile_w - 6) / bw, (tile_h - 6) / bh)
+        scaled = framed.resize((max(4, int(round(bw * ratio))), max(4, int(round(bh * ratio)))), Image.Resampling.NEAREST)
+    else:
+        scaled = framed.resize((bw * fit_scale, bh * fit_scale), Image.Resampling.NEAREST)
     out = Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
     out.alpha_composite(scaled, ((tile_w - scaled.width) // 2, (tile_h - scaled.height) // 2))
     return out
@@ -670,8 +736,8 @@ def _render_showcase_board_gif(
     else:
         cols, rows = 3, 3
 
-    panel_w = 176
-    panel_h = 148
+    panel_w = 224
+    panel_h = 156
     label_h = 22
     cell_w = panel_w
     cell_h = panel_h + label_h
@@ -897,19 +963,26 @@ def render_renderer_gif(
             for fxy in a["frames"]:
                 bucket.append((fxy, f"IDLE · {lbl}" if lbl not in ("IDLE", "EQUIP") else lbl))
 
+    num_frames = 12
+
     # -------- STAGE GROUP A: CUSTOMIZABLE MULTI-STYLE VARIANTS (Cloak of Infinity, Wings of Infinity, etc.) --------
     if has_variants:
         shared_ly = [ly for ly in base_layers if not ly.get("variant")]
+        idle_ovs = [{spn: seq[i % len(seq)][0] for spn, seq in idle_by_sp.items()} for i in range(num_frames)]
         for vname in variant_names[:4]:
             v_layers = shared_ly + [ly for ly in base_layers if ly.get("variant") == vname]
-            def _make_var_renderer(v_ly: list[dict[str, Any]], v_lbl: str):
+            v_bounds = _compute_locked_bounds(v_layers, sprites, grab, idle_ovs, "IDLE", fallback_img=fallback_img)
+            def _make_var_renderer(v_ly: list[dict[str, Any]], v_lbl: str, lb: tuple[int, int, int, int] | None):
                 def _r(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
                     phase = f_idx / max(1, total)
                     ov = {spn: seq[f_idx % len(seq)][0] for spn, seq in idle_by_sp.items()}
-                    im = _compose_layers_onto_tile(v_ly, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, fallback_img=fallback_img)
+                    im = _compose_layers_onto_tile(
+                        v_ly, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale,
+                        fallback_img=fallback_img, locked_bounds=lb,
+                    )
                     return im, f"STYLE · {v_lbl}"
                 return _r
-            stages.append({"label": f"STYLE · {vname}", "accent": (160, 225, 255, 230), "render": _make_var_renderer(v_layers, vname)})
+            stages.append({"label": f"STYLE · {vname}", "accent": (160, 225, 255, 230), "render": _make_var_renderer(v_layers, vname, v_bounds)})
 
     # -------- STAGE GROUP B: ALTERNATE FORM STATES (Dark/Light, Ground/Hover, Low/Med/High) --------
     elif has_alt_forms:
@@ -919,23 +992,29 @@ def render_renderer_gif(
                 for fxy in a["frames"]:
                     f_by_sp.setdefault(a["sprite"], []).append(fxy)
             f_state_tokens = {a["play_on_state"].lower() for a in fanims if a["play_on_state"]}
-            # Keep layers that either have no on_state OR match one of this form's states
             f_layers = [
                 ly for ly in base_layers
                 if not ly.get("on_state") or any(st in ly["on_state"].lower() or ly["on_state"].lower() in st for st in f_state_tokens)
             ] or base_layers
-            def _make_form_renderer(fl: list[dict[str, Any]], fsp: dict[str, list[tuple[int, int]]], lbl_f: str):
+            f_ovs = [{spn: seq[i % len(seq)] for spn, seq in f_by_sp.items()} for i in range(num_frames)]
+            f_bounds = _compute_locked_bounds(f_layers, sprites, grab, f_ovs, "IDLE", fallback_img=fallback_img)
+            def _make_form_renderer(fl: list[dict[str, Any]], fsp: dict[str, list[tuple[int, int]]], lbl_f: str, lb: tuple[int, int, int, int] | None):
                 def _r(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
                     phase = f_idx / max(1, total)
                     ov = {spn: seq[f_idx % len(seq)] for spn, seq in fsp.items()}
-                    im = _compose_layers_onto_tile(fl, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, fallback_img=fallback_img)
+                    im = _compose_layers_onto_tile(
+                        fl, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale,
+                        fallback_img=fallback_img, locked_bounds=lb,
+                    )
                     return im, f"FORM · {lbl_f}"
                 return _r
-            stages.append({"label": f"FORM · {flbl}", "accent": (160, 225, 255, 230), "render": _make_form_renderer(f_layers, f_by_sp, flbl)})
+            stages.append({"label": f"FORM · {flbl}", "accent": (160, 225, 255, 230), "render": _make_form_renderer(f_layers, f_by_sp, flbl, f_bounds)})
 
     # -------- STAGE GROUP C: STANDARD WEARABLE / IDLE PANEL (separated cleanly from Pet & Transform!) --------
     else:
         wear_label = "WINGS / WEARABLE" if has_dual_pet else ("NORMAL FORM" if has_transform else "IDLE")
+        idle_ovs = [{spn: seq[i % len(seq)][0] for spn, seq in idle_by_sp.items()} for i in range(num_frames)]
+        idle_bounds = _compute_locked_bounds(base_layers, sprites, grab, idle_ovs, "IDLE", fallback_img=fallback_img)
         def render_idle(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
             phase = f_idx / max(1, total)
             ov: dict[str, tuple[int, int]] = {}
@@ -946,7 +1025,8 @@ def render_renderer_gif(
                 if wear_label == "IDLE" and sub == "IDLE" and s_lbl != "IDLE":
                     sub = s_lbl
             im = _compose_layers_onto_tile(
-                base_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, fallback_img=fallback_img
+                base_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale,
+                fallback_img=fallback_img, locked_bounds=idle_bounds,
             )
             return im, sub
 
@@ -962,11 +1042,15 @@ def render_renderer_gif(
                 continue
             for fxy in a["frames"]:
                 pet_seq_by_sp.setdefault(a["sprite"], []).append(fxy)
+        pet_ovs = [{spn: seq[i % len(seq)] for spn, seq in pet_seq_by_sp.items()} for i in range(num_frames)]
+        pet_bounds = _compute_locked_bounds(pet_layers, sprites, grab, pet_ovs, "IDLE")
 
         def render_pet_form(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
             phase = f_idx / max(1, total)
             ov = {spn: seq[f_idx % len(seq)] for spn, seq in pet_seq_by_sp.items()}
-            im = _compose_layers_onto_tile(pet_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale)
+            im = _compose_layers_onto_tile(
+                pet_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, locked_bounds=pet_bounds
+            )
             bob = int(round(math.sin(phase * math.tau) * 4))
             shifted = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
             shifted.alpha_composite(im, (0, max(-8, min(8, bob))))
@@ -982,11 +1066,15 @@ def render_renderer_gif(
         for a in tf_anims:
             for fxy in a["frames"]:
                 tf_seq_by_sp.setdefault(a["sprite"], []).append(fxy)
+        tf_ovs = [{spn: seq[i % len(seq)] for spn, seq in tf_seq_by_sp.items()} for i in range(num_frames)]
+        tf_bounds = _compute_locked_bounds(transform_layers, sprites, grab, tf_ovs, "IDLE")
 
         def render_transform_form(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
             phase = f_idx / max(1, total)
             ov = {spn: seq[f_idx % len(seq)] for spn, seq in tf_seq_by_sp.items()}
-            im = _compose_layers_onto_tile(transform_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale)
+            im = _compose_layers_onto_tile(
+                transform_layers, sprites, grab, ov, pulse_sprites, phase, "IDLE", pw, ph, scale, locked_bounds=tf_bounds
+            )
             return im, "TRANSFORM FORM"
 
         stages.append({"label": "TRANSFORM FORM", "accent": (216, 180, 254, 235), "render": render_transform_form})
@@ -998,12 +1086,19 @@ def render_renderer_gif(
             lbl = (a["play_on_state"].split(".")[-1] or a["name"].replace("a_", "")).upper()[:14]
             for fxy in a["frames"]:
                 move_by_sp.setdefault(a["sprite"], []).append((fxy, lbl))
-        # Render the layer set whose sprites actually have move_anims (so Cryvern's wings flap cleanly in MOVE · JUMP!)
         move_sps_set = set(move_by_sp.keys())
         move_layers = [ly for ly in base_layers if ly["sprite"] in move_sps_set] or base_layers
         if has_variants and variant_names:
             shared_ly = [ly for ly in move_layers if not ly.get("variant")]
             move_layers = shared_ly + [ly for ly in move_layers if ly.get("variant") == variant_names[0]]
+        move_ovs = [
+            {
+                **{spn: seq[i % len(seq)][0] for spn, seq in idle_by_sp.items()},
+                **{spn: seq[i % len(seq)][0] for spn, seq in move_by_sp.items()},
+            }
+            for i in range(num_frames)
+        ]
+        move_bounds = _compute_locked_bounds(move_layers, sprites, grab, move_ovs, "MOVE", fallback_img=fallback_img)
 
         def render_move(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
             phase = f_idx / max(1, total)
@@ -1016,7 +1111,8 @@ def render_renderer_gif(
                 ov[spn] = fxy
                 sub = s_lbl
             im = _compose_layers_onto_tile(
-                move_layers, sprites, grab, ov, pulse_sprites, phase, "MOVE", pw, ph, scale, fallback_img=fallback_img
+                move_layers, sprites, grab, ov, pulse_sprites, phase, "MOVE", pw, ph, scale,
+                fallback_img=fallback_img, locked_bounds=move_bounds,
             )
             bob = int(round(math.sin(phase * math.tau) * 5))
             shifted = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
@@ -1031,7 +1127,6 @@ def render_renderer_gif(
         for a in punch_anims:
             for fxy in a["frames"]:
                 punch_by_sp.setdefault(a["sprite"], []).append(fxy)
-        # If the pet itself performs the punch (e.g. Cryvern breathing frost!), showcase the pet firing cleanly!
         punch_actor_layers = (
             pet_layers
             if (has_dual_pet and any(ly["sprite"] in punch_by_sp for ly in pet_layers))
@@ -1040,6 +1135,14 @@ def render_renderer_gif(
         if has_variants and variant_names:
             shared_ly = [ly for ly in punch_actor_layers if not ly.get("variant")]
             punch_actor_layers = shared_ly + [ly for ly in punch_actor_layers if ly.get("variant") == variant_names[0]]
+        punch_ovs = [
+            {
+                **{spn: seq[i % len(seq)][0] for spn, seq in idle_by_sp.items()},
+                **{spn: seq[i % len(seq)] for spn, seq in punch_by_sp.items()},
+            }
+            for i in range(num_frames)
+        ]
+        punch_bounds = _compute_locked_bounds(punch_actor_layers, sprites, grab, punch_ovs, "PUNCH", fallback_img=fallback_img)
 
         def render_punch(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
             phase = f_idx / max(1, total)
@@ -1051,7 +1154,8 @@ def render_renderer_gif(
             tile = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
             item_box_w = int(pw * 0.65) if punch_ps else pw
             item_img = _compose_layers_onto_tile(
-                punch_actor_layers, sprites, grab, ov, pulse_sprites, phase, "PUNCH", item_box_w, ph, scale, fallback_img=fallback_img
+                punch_actor_layers, sprites, grab, ov, pulse_sprites, phase, "PUNCH", item_box_w, ph, scale,
+                fallback_img=fallback_img, locked_bounds=punch_bounds,
             )
             tile.alpha_composite(item_img, (0, 0))
 
