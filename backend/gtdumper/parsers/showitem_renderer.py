@@ -31,13 +31,17 @@ from .item_animator import (
     ALT_FORM_KEYWORDS,
     LAYER_ORDER,
     _aligned_top_left,
-    _classify_particle,
     _compose_layers_onto_tile,
     _compute_locked_bounds,
     _crop_rect,
     _is_non_empty,
-    _layer_matches_mode,
+    _scale_sprite,
     _tint_alpha,
+    make_punch_renderer,
+    plan_punch_fx,
+    select_active_layers,
+    select_state_anims,
+    split_particles,
     summarize_item_effects,
 )
 from .rttex import crop_sprite_cell, guess_cell_size
@@ -141,9 +145,7 @@ def _compose_on_avatar(
     for av_z, av_im, av_dx, av_dy in avatar_layers:
         drawables.append((av_z, av_im, cx - 16 + av_dx, cy - 16 + av_dy + bob_px))
 
-    active = [ly for ly in layers if _layer_matches_mode(ly, mode)] if layers else []
-    if not active and layers:
-        active = layers[:3]
+    active = select_active_layers(layers, mode)
 
     sprite_flips: dict[str, set[bool]] = {}
     for ly in active:
@@ -341,6 +343,8 @@ def render_showitem_sheet_gif(
         if not idle_anims and other_p:
             idle_anims = other_p
 
+        move_anims = select_state_anims(move_anims, base_layers, "MOVE")
+
         alt_form_anims: dict[str, list[dict[str, Any]]] = {}
         for a in animations:
             if a["sprite"] not in primary_names:
@@ -357,9 +361,7 @@ def render_showitem_sheet_gif(
             for fxy in a["frames"]:
                 idle_by_sp.setdefault(a["sprite"], []).append(fxy)
 
-        punch_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "PUNCH"]
-        vfx_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "VFX"]
-        break_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "BREAK"]
+        punch_ps, vfx_ps, break_ps = split_particles(particles, sprites)
 
         # 1. Primary Wearable / Style / Form Panels (ON AVATAR when wearable!)
         if has_variants:
@@ -499,32 +501,15 @@ def render_showitem_sheet_gif(
             pu_ovs = [{**{s: q[i % len(q)] for s, q in idle_by_sp.items()}, **{s: q[i % len(q)] for s, q in pu_by_sp.items()}} for i in range(num_frames)]
             pu_lb = _compute_locked_bounds(pu_actor, sprites, grab, pu_ovs, "PUNCH", fallback_img=raw_cell)
 
-            def _r_pu(fi: int, tot: int, pw: int, ph: int) -> tuple[Image.Image, str]:
-                ph_t = fi / max(1, tot)
-                ov = {spn: seq[fi % len(seq)] for spn, seq in idle_by_sp.items()}
-                for spn, seq in pu_by_sp.items():
-                    ov[spn] = seq[fi % len(seq)]
-                tile = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-                box_w = int(pw * 0.62) if punch_ps else pw
-                actor_img = _compose_layers_onto_tile(pu_actor, sprites, grab, ov, pulse_sprites, ph_t, "PUNCH", box_w, ph, 3, fallback_img=raw_cell, locked_bounds=pu_lb)
-                tile.alpha_composite(actor_img, (0, 0))
-                pt = (fi % 4) / 3.0
-                for p_i, ps in enumerate(punch_ps[:2]):
-                    spn = ps["sprite"]
-                    pa = anim_by_sprite.get(spn)
-                    fxy = pa[0]["frames"][fi % len(pa[0]["frames"])] if pa else None
-                    pi = grab(spn, fxy)
-                    if pi is None or not _is_non_empty(pi, 4):
-                        continue
-                    if ps.get("is_beam"):
-                        bl = max(24, int((pw * 0.44) * (0.45 + 0.55 * pt)))
-                        bh = min(ph - 20, max(18, pi.height * 2))
-                        bm = _tint_alpha(pi.resize((bl, bh), Image.Resampling.NEAREST), 0.45 + 0.55 * (1.0 - abs(pt - 0.4)))
-                        tile.alpha_composite(bm, (min(pw - bm.width - 4, int(pw * 0.48)), (ph - bm.height) // 2))
-                    else:
-                        psc = _tint_alpha(pi.resize((pi.width * 2, pi.height * 2), Image.Resampling.NEAREST), 0.4 + 0.6 * (1.0 - abs(pt - 0.35)))
-                        tile.alpha_composite(psc, (min(pw - psc.width - 4, int(pw * 0.48) + p_i * 8), (ph - psc.height) // 2))
-                return tile, "PUNCH FX"
+            def _draw_pu_actor(fi: int, w: int, h: int) -> Image.Image:
+                return _compose_layers_onto_tile(
+                    pu_actor, sprites, grab, pu_ovs[fi], pulse_sprites, fi / num_frames, "PUNCH", w, h, 3,
+                    fallback_img=raw_cell, locked_bounds=pu_lb,
+                )
+
+            _r_pu = make_punch_renderer(
+                _draw_pu_actor, plan_punch_fx(punch_ps, particles, sprites), grab, anim_by_sprite
+            )
             stages.append({"label": "PUNCH FX", "accent": (253, 186, 116, 235), "render": _r_pu})
 
         # 6. VFX / TRAIL & BREAK / HIT FX
@@ -539,7 +524,7 @@ def render_showitem_sheet_gif(
                     pi = grab(spn, fxy)
                     if pi is None or not _is_non_empty(pi, 4):
                         continue
-                    psc = pi.resize((min(72, pi.width * 2), min(72, pi.height * 2)), Image.Resampling.NEAREST)
+                    psc = _scale_sprite(pi, 2, 72)
                     for k in range(3):
                         t = ((fi / max(1, tot)) + k / 3.0 + idx_p * 0.17) % 1.0
                         part = _tint_alpha(psc, 0.25 + 0.75 * math.sin(t * math.pi))
@@ -564,7 +549,7 @@ def render_showitem_sheet_gif(
                     pi = grab(b_sp, fxy)
                     if pi is None or not _is_non_empty(pi, 4):
                         continue
-                    psc = _tint_alpha(pi.resize((min(56, pi.width * 2), min(56, pi.height * 2)), Image.Resampling.NEAREST), max(0.0, 1.0 - max(0.0, (t - 0.6) / 0.4)))
+                    psc = _tint_alpha(_scale_sprite(pi, 2, 56), max(0.0, 1.0 - max(0.0, (t - 0.6) / 0.4)))
                     ang = (k / 6.0) * math.tau + 0.3
                     dist = 8 + t * 44
                     px = cx + int(math.cos(ang) * dist) - psc.width // 2

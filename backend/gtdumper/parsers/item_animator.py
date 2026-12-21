@@ -94,6 +94,11 @@ WEARABLE_RULES: set[str] = {
     "RenderInFront",
 }
 
+HAND_SLOT_ORIGINS: dict[str, tuple[int, int]] = {
+    "RenderHandItem": (-6, 0),
+    "RenderBackHandItem": (12, 5),
+}
+
 ALT_FORM_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("dark", "DARK"),
     ("light", "LIGHT"),
@@ -231,6 +236,32 @@ def _parse_xml_lenient(raw: str) -> ET.Element:
         return ET.fromstring(cleaned)
 
 
+def _keyframe_values(elem: ET.Element, set_name: str) -> list[float]:
+    """First component of every value a particle property takes (plain `<Set>` or `<Curve>` keyframes)."""
+    values = [_safe_float((s.text or "").split(",")[0]) for s in elem.findall("Set") if s.attrib.get("name") == set_name]
+    for curve in elem.findall("Curve"):
+        if curve.attrib.get("name") == set_name:
+            values += [_safe_float(k.text.split(",")[1]) for k in curve.findall("KeyFrame") if k.text and "," in k.text]
+    return values
+
+
+def _is_particle_visible(p_elem: ET.Element | None) -> bool:
+    if p_elem is None:
+        return True
+    alphas = _keyframe_values(p_elem, "initialAlpha") + _keyframe_values(p_elem, "finalAlpha")
+    return not alphas or max(alphas) > 0
+
+
+def _particle_scale(p_elem: ET.Element | None) -> float:
+    if p_elem is None:
+        return 1.0
+    scales = _keyframe_values(p_elem, "initialScale")
+    for rnd in p_elem.findall("Random"):
+        if rnd.attrib.get("name") == "initialScale":
+            scales.append(_safe_float((rnd.attrib.get("max") or "").split(",")[0], 1.0))
+    return max(0.4, min(2.0, max(scales, default=1.0)))
+
+
 def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
     """Deep-parse any Growtopia `ItemRenderer` XML across all 345+ variants."""
     raw = xml_path.read_text(encoding="utf-8", errors="replace")
@@ -307,7 +338,13 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
     ps_stage_from_rules: dict[str, tuple[str, str]] = {}
     rr = root.find("RenderRules")
     if rr is not None:
-        def _walk_rule(node: ET.Element, rtag: str, inherited_state: str = "", inherited_variant: str = "") -> None:
+        def _walk_rule(
+            node: ET.Element,
+            rtag: str,
+            inherited_state: str = "",
+            inherited_variant: str = "",
+            origin: tuple[int, int] = (0, 0),
+        ) -> None:
             local_variant = _extract_variant_from_stopif(node) or inherited_variant
             for ch in node:
                 cur_state = ch.attrib.get("onState") or ch.attrib.get("onAction") or inherited_state
@@ -315,6 +352,10 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
                     ps_name = ch.attrib.get("name", "")
                     if ps_name:
                         ps_stage_from_rules.setdefault(ps_name, (rtag, cur_state))
+                elif ch.tag == "Translate":
+                    if rtag in HAND_SLOT_ORIGINS and not ch.attrib.get("onState"):
+                        tx, ty = _parse_int_pair(ch.text, (0, 0))
+                        origin = (origin[0] + tx, origin[1] + ty)
                 elif ch.tag == "SpriteRender":
                     sname = ch.attrib.get("name", "")
                     if sname and sname in sprites:
@@ -331,7 +372,7 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
                             "rule": rtag,
                             "order": LAYER_ORDER.get(rtag, 50),
                             "sprite": sname,
-                            "offset": (ox, oy),
+                            "offset": (origin[0] + ox, origin[1] + oy),
                             "flip_x": fx != 0,
                             "flip_y": fy != 0,
                             "scale": (max(0.25, min(2.5, sx)), max(0.25, min(2.5, sy))),
@@ -340,10 +381,12 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
                             "variant": local_variant,
                         })
                 elif ch.tag != "StopIf":
-                    _walk_rule(ch, rtag, cur_state, local_variant)
+                    _walk_rule(ch, rtag, cur_state, local_variant, origin)
 
         for rule in rr:
-            _walk_rule(rule, rule.tag, rule.attrib.get("onState", ""), "")
+            _walk_rule(
+                rule, rule.tag, rule.attrib.get("onState", ""), "", HAND_SLOT_ORIGINS.get(rule.tag, (0, 0))
+            )
     render_layers.sort(key=lambda ly: ly["order"])
 
     # 5. ParticleSystems (enriched with RenderRules stage triggers!)
@@ -360,10 +403,13 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
         p_sets: dict[str, str] = {}
         e_sets: dict[str, str] = {}
         p_elem = ps.find("Particle")
+        spawned = [secondary] if secondary else []
         if p_elem is not None:
+            spawned += [(n.text or "").strip() for n in p_elem.iterfind("OnFinish/ParticleSystemName")]
             for s in p_elem.findall("Set"):
                 if "name" in s.attrib:
                     p_sets[s.attrib["name"]] = (s.text or "").strip()
+        aims_at_target = p_elem is not None and any(v.attrib.get("source") == "targetPos" for v in p_elem.iter("VectorTo"))
         e_elem = ps.find("Emitter")
         if e_elem is not None:
             for s in e_elem.findall("Set"):
@@ -374,6 +420,11 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
             "stage": stage,
             "state": state,
             "secondary": secondary,
+            "spawns": spawned,
+            "attachment": e_elem.attrib.get("attachment", "") if e_elem is not None else "",
+            "aims_at_target": aims_at_target,
+            "visible": _is_particle_visible(p_elem),
+            "scale": _particle_scale(p_elem),
             "sprite": p_sets.get("sprite", ""),
             "is_beam": p_sets.get("isBeamParticle", "").lower() == "true",
             "blending": p_sets.get("blendingMode", ""),
@@ -482,6 +533,26 @@ def summarize_item_effects(
     }
 
 
+def _state_tokens(state: str) -> list[tuple[str, str]]:
+    """Split `Action.Idle|Action.Walk` into lowercase `(state_machine, value)` pairs."""
+    pairs = [t.strip().lower().rpartition(".") for t in state.split("|") if t.strip()]
+    return [(machine, value) for machine, _, value in pairs]
+
+
+def _is_resting(value: str) -> bool:
+    return value in ("no", "false", "off", "idle") or value.startswith("none")
+
+
+def _is_punching(machine: str, value: str) -> bool:
+    return "punch" in machine + value and not _is_resting(value)
+
+
+def _is_outside_punch(state: str) -> bool:
+    """True for states that also (or only) run while not punching, e.g. `Punch.No` or `IDLE|WALK|PUNCH`."""
+    tokens = _state_tokens(state)
+    return any("punch" in m + v for m, v in tokens) and not all(_is_punching(m, v) for m, v in tokens)
+
+
 def _classify_particle(ps: dict[str, Any]) -> str:
     """Bucket a particle system into PUNCH, BREAK, or VFX."""
     stage = (ps.get("stage") or "").lower()
@@ -491,9 +562,167 @@ def _classify_particle(ps: dict[str, Any]) -> str:
         k in name for k in ("break", "destroy", "shrapnel", "explosion", "hit_", "death", "kill")
     ):
         return "BREAK"
+    if _is_outside_punch(state):
+        return "VFX"
     if "punch" in stage or "punch" in state or any(k in name for k in ("punch", "muzzle", "laser", "beam", "slash")):
         return "PUNCH"
     return "VFX"
+
+
+def split_particles(
+    particles: list[dict[str, Any]],
+    sprites: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Sort drawable particle systems into `(punch, vfx, break)`; systems spawned by a punch stay with the punch."""
+    by_name = {ps["name"]: ps for ps in particles}
+    groups: dict[str, list[dict[str, Any]]] = {"PUNCH": [], "VFX": [], "BREAK": []}
+    punch_children: set[str] = set()
+    for ps in particles:
+        if _classify_particle(ps) == "PUNCH":
+            punch_children.update(n for n in ps["spawns"] if n in by_name and not by_name[n]["stage"])
+    for ps in particles:
+        if ps["sprite"] in sprites and ps["name"] not in punch_children:
+            groups[_classify_particle(ps)].append(ps)
+    return groups["PUNCH"], groups["VFX"], groups["BREAK"]
+
+
+PUNCH_STAGE_ORDER = ("onpunchbegin", "onpunchstart", "", "onpunchstop", "onpunchend")
+
+
+def plan_punch_fx(
+    punch_ps: list[dict[str, Any]],
+    particles: list[dict[str, Any]],
+    sprites: dict[str, dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Assign every punch particle system one role in the sequence muzzle -> beam/projectile -> impact -> trail."""
+    by_name = {ps["name"]: ps for ps in particles}
+    plan: dict[str, list[dict[str, Any]]] = {"muzzle": [], "beam": [], "projectile": [], "impact": [], "trail": [], "burst": []}
+
+    def add(role: str, ps: dict[str, Any], limit: int) -> None:
+        seen = {p["sprite"] for p in plan[role]}
+        if ps["visible"] and ps["sprite"] in sprites and ps["sprite"] not in seen and len(seen) < limit:
+            plan[role].append(ps)
+
+    def stage_rank(ps: dict[str, Any]) -> int:
+        stage = ps["stage"].lower()
+        return PUNCH_STAGE_ORDER.index(stage if stage in PUNCH_STAGE_ORDER else "")
+
+    for ps in sorted(punch_ps, key=stage_rank):
+        if ps["is_beam"]:
+            add("beam", ps, 2)
+        elif ps["attachment"].startswith("targetPos"):
+            add("impact", ps, 3)
+        elif ps["aims_at_target"] or ps["attachment"] == "contextRotation":
+            add("projectile", ps, 3)
+        elif any(ps["name"] in other["spawns"] for other in punch_ps):
+            continue
+        else:
+            add("muzzle", ps, 2)
+        for child in ps["spawns"]:
+            if child in by_name:
+                add("trail" if child == ps["secondary"] else "burst", by_name[child], 1)
+    return plan
+
+
+def _scale_sprite(img: Image.Image, factor: float, max_side: int) -> Image.Image:
+    factor = min(factor, max_side / max(img.width, img.height))
+    return img.resize(
+        (max(2, round(img.width * factor)), max(2, round(img.height * factor))), Image.Resampling.NEAREST
+    )
+
+
+def _paste_centered(tile: Image.Image, img: Image.Image, cx: float, cy: float) -> None:
+    layer = Image.new("RGBA", tile.size, (0, 0, 0, 0))
+    layer.paste(img, (round(cx - img.width / 2), round(cy - img.height / 2)))
+    tile.alpha_composite(layer)
+
+
+def make_punch_renderer(
+    draw_actor: Callable[[int, int, int], Image.Image],
+    plan: dict[str, list[dict[str, Any]]],
+    grab: Callable[[str, tuple[int, int] | None], Image.Image | None],
+    anim_by_sprite: dict[str, list[dict[str, Any]]],
+) -> Callable[[int, int, int, int], tuple[Image.Image, str]]:
+    """Play one punch per loop: wind-up, muzzle flash, shot crossing to the target, impact, then settling debris.
+
+    `draw_actor(frame, width, height)` draws the item; it gets the left half when there are effects to show.
+    """
+    has_fx = any(plan.values())
+    travels = bool(plan["projectile"])
+    fire_frame = 2
+    hit_frame = fire_frame + (4 if travels else 1)
+    actor_frames: list[Image.Image] = []
+
+    def sprite_at(ps: dict[str, Any], f_idx: int, factor: float, max_side: int) -> Image.Image | None:
+        anims = anim_by_sprite.get(ps["sprite"])
+        img = grab(ps["sprite"], anims[0]["frames"][f_idx % len(anims[0]["frames"])] if anims else None)
+        if img is None or not _is_non_empty(img, min_pixels=4):
+            return None
+        return _scale_sprite(img, factor * ps["scale"], max_side)
+
+    def render(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+        actor_w = pw // 2 if has_fx else pw
+        if not actor_frames:
+            actor_frames.extend(draw_actor(i, actor_w, ph) for i in range(total))
+        tile = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+        tile.alpha_composite(actor_frames[f_idx], (0, 0))
+        if not has_fx:
+            return tile, "PUNCH FX"
+
+        muzzle_x = max((bb[2] for bb in (im.getbbox() for im in actor_frames) if bb), default=actor_w)
+        target_x = pw - 34
+        mid_y = ph / 2
+
+        def lane_y(index: int, count: int) -> float:
+            return mid_y + (index - (count - 1) / 2) * 30
+
+        for i, ps in enumerate(plan["muzzle"]):
+            age = f_idx - fire_frame
+            if 0 <= age < 3 and (img := sprite_at(ps, f_idx, 2, 52)) is not None:
+                _paste_centered(tile, _tint_alpha(img, (0.8, 1.0, 0.5)[age]), muzzle_x + 8, lane_y(i, len(plan["muzzle"])))
+
+        for i, ps in enumerate(plan["beam"]):
+            age = f_idx - fire_frame
+            if 0 <= age < 5 and (img := sprite_at(ps, f_idx, 2, 64)) is not None:
+                beam = img.resize((target_x - muzzle_x, img.height), Image.Resampling.NEAREST)
+                beam = _tint_alpha(beam, (0.7, 1.0, 1.0, 0.8, 0.4)[age])
+                _paste_centered(tile, beam, (muzzle_x + target_x) / 2, lane_y(i, len(plan["beam"])))
+
+        for i, ps in enumerate(plan["projectile"]):
+            age = f_idx - fire_frame
+            if 0 <= age <= hit_frame - fire_frame and (img := sprite_at(ps, f_idx, 2, 52)) is not None:
+                progress = age / (hit_frame - fire_frame)
+                _paste_centered(
+                    tile, img, muzzle_x + 14 + (target_x - muzzle_x - 14) * progress, lane_y(i, len(plan["projectile"]))
+                )
+
+        for i, ps in enumerate(plan["impact"]):
+            age = f_idx - hit_frame - i * 2
+            if 0 <= age < 3 and (img := sprite_at(ps, f_idx, 2, 60)) is not None:
+                _paste_centered(tile, _tint_alpha(img, (1.0, 1.0, 0.5)[age]), target_x, mid_y)
+
+        for ps in plan["trail"]:
+            for k in range(5):
+                age = f_idx - fire_frame - 1 - k // 2
+                if 0 <= age < 6 and (img := sprite_at(ps, k, 2, 28)) is not None:
+                    sway = math.sin((age + k) * 1.1) * 4
+                    x = muzzle_x + 10 + (target_x - muzzle_x - 16) * k / 4 + sway
+                    _paste_centered(tile, _tint_alpha(img, 1.0 - age / 6), x, mid_y + 6 + age * 7)
+
+        for ps in plan["burst"]:
+            age = f_idx - hit_frame
+            if 0 <= age < 5 and (img := sprite_at(ps, f_idx, 2, 28)) is not None:
+                faded = _tint_alpha(img, 1.0 - age / 5)
+                for k in range(5):
+                    angle = k / 5 * math.tau + 0.4
+                    dist = 8 + age * 6
+                    _paste_centered(
+                        tile, faded, target_x + math.cos(angle) * dist, mid_y + math.sin(angle) * dist + age * age
+                    )
+
+        return tile, "PUNCH FX"
+
+    return render
 
 
 def _layer_matches_mode(layer: dict[str, Any], mode: str) -> bool:
@@ -501,7 +730,12 @@ def _layer_matches_mode(layer: dict[str, Any], mode: str) -> bool:
     os_val = (layer.get("on_state") or "").lower()
     if not os_val:
         return True
+    tokens = _state_tokens(os_val)
+    if mode != "PUNCH" and all(_is_punching(m, v) for m, v in tokens):
+        return False
     if mode == "PUNCH":
+        if all("punch" in m and _is_resting(v) for m, v in tokens):
+            return False
         if any(k in os_val for k in ("punch", "attack", "fire", "action")):
             return True
         if any(k in os_val for k in ("idle", "sleep", "punch.no")):
@@ -519,6 +753,70 @@ def _layer_matches_mode(layer: dict[str, Any], mode: str) -> bool:
     if any(k in os_val for k in ("punch.yes", "moving", "jump", "fall", "sleep")):
         return False
     return True
+
+
+RESTING_STATE_PREFERENCE = ("idle", "none", "no", "false", "off", "equip", "default", "onground", "both", "right")
+ACTIVE_STATE_WORDS: dict[str, tuple[str, ...]] = {
+    "IDLE": (),
+    "MOVE": ("move", "moving", "walk", "horizontal", "jump", "fall", "fly"),
+    "PUNCH": ("punch", "attack", "fire"),
+}
+
+
+def _state_rank(machine: str, value: str, mode: str) -> int:
+    """Lower is a better fit for `mode`; ties keep the XML order."""
+    if mode == "PUNCH" and _is_punching(machine, value):
+        return -1
+    if any(word in value for word in ACTIVE_STATE_WORDS[mode]):
+        return -1
+    for rank, word in enumerate(RESTING_STATE_PREFERENCE):
+        if value == word or (word in ("idle", "none") and value.startswith(word)):
+            return rank
+    busy = any(word in value for word in ("punch", "dance", "walk", "move", "zombie", "yes", "true"))
+    return len(RESTING_STATE_PREFERENCE) + busy
+
+
+def _is_dying_or_zombie(state: str) -> bool:
+    tokens = _state_tokens(state)
+    return bool(tokens) and all(
+        any(word in machine + value for word in ("dying", "death", "zombie", "infected")) and not _is_resting(value)
+        for machine, value in tokens
+    )
+
+
+def _resolve_states(layers: list[dict[str, Any]], mode: str) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Layers that may show in `mode`, and the one value each of their state machines is held in."""
+    living = [ly for ly in layers if not _is_dying_or_zombie(ly.get("on_state") or "")] or layers
+    candidates = [ly for ly in living if _layer_matches_mode(ly, mode)] or living[:3]
+    values: dict[str, list[str]] = {}
+    for ly in candidates:
+        for machine, value in _state_tokens(ly.get("on_state") or ""):
+            values.setdefault(machine, []).append(value)
+    return candidates, {m: min(vals, key=lambda v: _state_rank(m, v, mode)) for m, vals in values.items()}
+
+
+def select_active_layers(layers: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
+    """Layers visible in `mode`, with every state machine held in exactly one state."""
+    candidates, current = _resolve_states(layers, mode)
+    active = []
+    for ly in candidates:
+        tokens = _state_tokens(ly.get("on_state") or "")
+        if not tokens or any(current[machine] == value for machine, value in tokens):
+            active.append(ly)
+    return active
+
+
+def select_state_anims(
+    anims: list[dict[str, Any]], layers: list[dict[str, Any]], mode: str
+) -> list[dict[str, Any]]:
+    """Drop animations of states the visible layers are not in; without this, jump frames play on walk layers."""
+    _, current = _resolve_states(layers, mode)
+
+    def plays(anim: dict[str, Any]) -> bool:
+        tokens = [(m, v) for m, v in _state_tokens(anim["play_on_state"]) if m in current]
+        return not tokens or any(current[m] == v for m, v in tokens)
+
+    return [a for a in anims if plays(a)] or anims
 
 
 def _aligned_top_left(ox: int, oy: int, w: int, h: int, alignment: str) -> tuple[int, int]:
@@ -555,9 +853,7 @@ def _compose_layers_native(
     Returns `(comp_img, min_x, min_y, world_visible_bbox)` where `world_visible_bbox`
     is `(wx0, wy0, wx1, wy1)` of actual non-empty pixels in world space.
     """
-    active = [ly for ly in layers if _layer_matches_mode(ly, mode)]
-    if not active:
-        active = layers[:3]
+    active = select_active_layers(layers, mode)
 
     seen_pet_wearable: dict[str, str] = {}
     deduped: list[dict[str, Any]] = []
@@ -928,6 +1224,8 @@ def render_renderer_gif(
     if not idle_anims and other_primary:
         idle_anims = other_primary
 
+    move_anims = select_state_anims(move_anims, base_layers, "MOVE")
+
     # Detect alternate form/mode states (e.g. AnomalyAura Dark vs Light; CloakofChaos Ground vs Hover; Beatmaster Low/Med/High)
     alt_form_anims: dict[str, list[dict[str, Any]]] = {}
     for a in animations:
@@ -941,9 +1239,7 @@ def render_renderer_gif(
     # Only promote alt forms if >= 2 distinct forms exist (e.g., DARK + LIGHT or GROUND + HOVER)
     has_alt_forms = len(alt_form_anims) >= 2 and not has_variants
 
-    punch_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "PUNCH"]
-    vfx_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "VFX"]
-    break_ps = [ps for ps in particles if ps.get("sprite") in sprites and _classify_particle(ps) == "BREAK"]
+    punch_ps, vfx_ps, break_ps = split_particles(particles, sprites)
 
     stages: list[dict[str, Any]] = []
 
@@ -1144,50 +1440,15 @@ def render_renderer_gif(
         ]
         punch_bounds = _compute_locked_bounds(punch_actor_layers, sprites, grab, punch_ovs, "PUNCH", fallback_img=fallback_img)
 
-        def render_punch(f_idx: int, total: int, pw: int, ph: int) -> tuple[Image.Image, str]:
-            phase = f_idx / max(1, total)
-            ov: dict[str, tuple[int, int]] = {}
-            for spn, seq in idle_by_sp.items():
-                ov[spn] = seq[f_idx % len(seq)][0]
-            for spn, seq in punch_by_sp.items():
-                ov[spn] = seq[f_idx % len(seq)]
-            tile = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-            item_box_w = int(pw * 0.65) if punch_ps else pw
-            item_img = _compose_layers_onto_tile(
-                punch_actor_layers, sprites, grab, ov, pulse_sprites, phase, "PUNCH", item_box_w, ph, scale,
+        def draw_punch_actor(f_idx: int, w: int, h: int) -> Image.Image:
+            return _compose_layers_onto_tile(
+                punch_actor_layers, sprites, grab, punch_ovs[f_idx], pulse_sprites, f_idx / num_frames, "PUNCH", w, h, scale,
                 fallback_img=fallback_img, locked_bounds=punch_bounds,
             )
-            tile.alpha_composite(item_img, (0, 0))
 
-            # Render punch VFX (beams extend right, muzzle flashes rotate/pulse!)
-            pulse_t = (f_idx % 4) / 3.0  # 0.0 -> 1.0 burst cycle
-            for p_i, ps in enumerate(punch_ps[:3]):
-                sp_name = ps["sprite"]
-                p_anims = anim_by_sprite.get(sp_name)
-                fxy = p_anims[0]["frames"][f_idx % len(p_anims[0]["frames"])] if p_anims else None
-                p_img = grab(sp_name, fxy)
-                if p_img is None or not _is_non_empty(p_img, min_pixels=4):
-                    continue
-                if ps.get("is_beam"):
-                    # Extend beam horizontally with smooth alpha fade
-                    beam_len = max(24, int((pw * 0.48) * (0.45 + 0.55 * pulse_t)))
-                    beam_h = min(ph - 24, max(20, p_img.height * 2))
-                    beam = p_img.resize((beam_len, beam_h), Image.Resampling.NEAREST)
-                    beam = _tint_alpha(beam, 0.45 + 0.55 * (1.0 - abs(pulse_t - 0.4)))
-                    bx = min(pw - beam.width - 4, int(pw * 0.46))
-                    by = (ph - beam.height) // 2
-                    tile.alpha_composite(beam, (max(0, bx), max(0, by)))
-                else:
-                    p_sc = p_img.resize((p_img.width * 2, p_img.height * 2), Image.Resampling.NEAREST)
-                    if abs(ps.get("rot_rate", 0)) > 1:
-                        p_sc = p_sc.rotate(-(f_idx * 45) % 360, resample=Image.Resampling.NEAREST, expand=True)
-                    p_sc = _tint_alpha(p_sc, 0.35 + 0.65 * (1.0 - abs(pulse_t - 0.35)))
-                    px = min(pw - p_sc.width - 4, int(pw * 0.44) + p_i * 10)
-                    py = (ph - p_sc.height) // 2
-                    tile.alpha_composite(p_sc, (max(0, px), max(0, py)))
-
-            return tile, "PUNCH FX"
-
+        render_punch = make_punch_renderer(
+            draw_punch_actor, plan_punch_fx(punch_ps, particles, sprites), grab, anim_by_sprite
+        )
         stages.append({"label": "PUNCH FX", "accent": (253, 186, 116, 235), "render": render_punch})
 
     # -------- STAGE 4: PASSIVE VFX / AURA / TRAIL PARTICLES (when present) --------
@@ -1202,7 +1463,7 @@ def render_renderer_gif(
                 p_img = grab(sp_name, fxy)
                 if p_img is None or not _is_non_empty(p_img, min_pixels=4):
                     continue
-                p_sc = p_img.resize((min(96, p_img.width * 2), min(96, p_img.height * 2)), Image.Resampling.NEAREST)
+                p_sc = _scale_sprite(p_img, 2, 72)
                 # Emit 3 orbiting / drifting particles smoothly across the loop
                 for k in range(3):
                     t = ((f_idx / max(1, total)) + k / 3.0 + idx_p * 0.17) % 1.0
@@ -1249,7 +1510,7 @@ def render_renderer_gif(
                 p_img = grab(primary_sp, fxy)
                 if p_img is None or not _is_non_empty(p_img, min_pixels=4):
                     continue
-                p_sc = p_img.resize((min(64, p_img.width * 2), min(64, p_img.height * 2)), Image.Resampling.NEAREST)
+                p_sc = _scale_sprite(p_img, 2, 64)
                 p_sc = p_sc.rotate(int(t * 240 * (1 if k % 2 == 0 else -1)), resample=Image.Resampling.NEAREST, expand=True)
                 p_sc = _tint_alpha(p_sc, max(0.0, 1.0 - max(0.0, (t - 0.65) / 0.35)))
                 ang = (k / 6.0) * math.tau + 0.35
@@ -1265,7 +1526,7 @@ def render_renderer_gif(
                 sec_sp = break_sprites[1][0]
                 s_img = grab(sec_sp, None)
                 if s_img is not None and _is_non_empty(s_img, min_pixels=4):
-                    s_sc = s_img.resize((min(72, s_img.width * 2), min(72, s_img.height * 2)), Image.Resampling.NEAREST)
+                    s_sc = _scale_sprite(s_img, 2, 72)
                     s_sc = _tint_alpha(s_sc, math.sin(t * math.pi) * 0.75)
                     tile.alpha_composite(s_sc, ((pw - s_sc.width) // 2, (ph - s_sc.height) // 2))
 

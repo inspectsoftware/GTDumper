@@ -16,9 +16,9 @@ from .item_animator import (
     _aligned_top_left,
     _crop_rect,
     _is_non_empty,
-    _layer_matches_mode,
     _tint_alpha,
     parse_item_renderer_full,
+    select_active_layers,
 )
 from .rttex import crop_sprite_cell, guess_cell_size
 from .watermark import (
@@ -314,9 +314,7 @@ def render_avatar_tryon_gif(
                         if a["frames"]:
                             ov[a["sprite"]] = a["frames"][f_idx % len(a["frames"])]
 
-                active_layers = [ly for ly in rdata["render_layers"] if _layer_matches_mode(ly, "IDLE")]
-                if not active_layers:
-                    active_layers = rdata["render_layers"][:3]
+                active_layers = select_active_layers(rdata["render_layers"], "IDLE")
 
                 # Deduplicate pet vs chest copies of same sprite
                 seen_sp: set[str] = set()
