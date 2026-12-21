@@ -93,17 +93,17 @@ def test_released_leaks_name_the_item_and_the_wait() -> None:
         assert (counts["unreleased"], counts["released"]) == (1, 3), counts
 
 
-def test_wall_edges_and_frames_belong_to_the_released_tile() -> None:
+def check_tile_cells(scanned_days_ago: float) -> None:
     with temp_db() as (db, _):
         sheet = "tiles_page18.rttex"
         record(db, "b1", [cell(sheet, x, y) for y in (0, 1) for x in range(8)] + [cell(sheet, x) for x in (8, 9, 10, 20, 21)])
-        db._conn.execute("UPDATE sprite_diffs SET created_at = created_at - ?", (2 * DAY_S,))
+        db._conn.execute("UPDATE sprite_diffs SET created_at = created_at - ?", (scanned_days_ago * DAY_S,))
         record(db, "b2", [cell(sheet, 11)])
         for iid, name, tx, spread, action in ((100, "Snowy Wall", 0, 5, 17), (102, "Fireplace", 8, 1, 122), (104, "Star", 20, 1, 17)):
             add_item(db, iid, name, sheet, tx)
             db._conn.execute("UPDATE items SET spread_type = ?, action_type = ? WHERE id = ?", (spread, action, iid))
             db._conn.execute(
-                "INSERT INTO item_diffs (item_id, change_type, item_name, changes_json, created_at) VALUES (?, 'ADDED', ?, '{}', strftime('%s','now') - 60)",
+                "INSERT INTO item_diffs (item_id, change_type, item_name, changes_json, created_at) VALUES (?, 'ADDED', ?, '{}', strftime('%s','now') - 172800)",
                 (iid, name),
             )
         used_by = {(leak["tx"], leak["ty"]): (leak["released_item"] or {}).get("name") for leak in collect_leaks(db)}
@@ -111,7 +111,15 @@ def test_wall_edges_and_frames_belong_to_the_released_tile() -> None:
         assert {used_by[(x, 0)] for x in (8, 9, 10)} == {"Fireplace"}
         assert used_by[(20, 0)] == "Star"
         assert used_by[(21, 0)] is None, "a plain block has one cell, so its neighbour is a separate leak"
-        assert used_by[(11, 0)] is None, "art that appeared after the release is a new leak"
+        assert used_by[(11, 0)] is None, "art that appeared long after the release is a new leak"
+
+
+def test_wall_edges_and_frames_belong_to_the_released_tile() -> None:
+    check_tile_cells(scanned_days_ago=3)
+
+
+def test_art_scanned_just_after_the_items_arrive_still_counts() -> None:
+    check_tile_cells(scanned_days_ago=1.9)
 
 
 def test_particles_are_counted_apart() -> None:
@@ -143,6 +151,7 @@ if __name__ == "__main__":
     test_duplicates_and_icons_are_one_leak()
     test_released_leaks_name_the_item_and_the_wait()
     test_wall_edges_and_frames_belong_to_the_released_tile()
+    test_art_scanned_just_after_the_items_arrive_still_counts()
     test_particles_are_counted_apart()
     test_related_leaks_become_one_probable_item()
     print("PASS: leaks merge, resolve to released items and group into probable items")

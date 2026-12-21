@@ -16,6 +16,7 @@ LEAK_CLASSES = (UNRELEASED, STORE_BANNER)
 ICON_SUFFIX = "_icon.rttex"
 DAY_S = 86400
 SINGLE_CELL_ACTIONS = {8, 17, 18, 37}
+SPRITE_SCAN_LAG_S = DAY_S
 
 KIND_BY_PREFIX: tuple[tuple[str, str], ...] = (
     ("particle", "PARTICLE"),
@@ -209,14 +210,18 @@ def _claim_extra_tile_cells(
         if leak["status"] == "UNRELEASED" and leak["kind"] == "TILE"
     }
 
-    def claim(cell: tuple[str, int, int], item: dict[str, Any]) -> bool:
-        leak = open_cells.get(cell)
+    def claim(cell: tuple[str, int, int], item: dict[str, Any]) -> None:
+        if cell in open_cells and cell not in owners:
+            _mark_released(open_cells.pop(cell), item, release_times.get(item["id"]))
+
+    def came_with(cell: tuple[str, int, int], item: dict[str, Any]) -> bool:
         released_at = release_times.get(item["id"])
-        if leak is None or cell in owners or released_at is None or released_at < leak["created_at"]:
-            return False
-        _mark_released(leak, item, released_at)
-        del open_cells[cell]
-        return True
+        return (
+            cell in open_cells
+            and cell not in owners
+            and released_at is not None
+            and open_cells[cell]["created_at"] <= released_at + SPRITE_SCAN_LAG_S
+        )
 
     for (sheet, x, y), item in sorted(owners.items()):
         width, height = SPREAD_CELLS.get(item["spread"], (1, 1))
@@ -225,7 +230,8 @@ def _claim_extra_tile_cells(
                 claim((sheet, x + dx, y + dy), item)
         if (width, height) == (1, 1) and item["action"] not in SINGLE_CELL_ACTIONS:
             dx = 1
-            while claim((sheet, x + dx, y), item):
+            while came_with((sheet, x + dx, y), item):
+                claim((sheet, x + dx, y), item)
                 dx += 1
 
 
