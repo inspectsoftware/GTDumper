@@ -74,9 +74,9 @@ export const OverviewView: React.FC<Props> = ({ data, onNavigate, onOpenSheet })
         </div>
         <div className="w-[46ch] shrink-0 overflow-y-auto border-l border-line px-3 py-2">
           <div className="mb-1 flex justify-between">
-            <span className="text-hi">unmapped sprites</span>
+            <span className="text-hi">unreleased sprites</span>
             <button className="lnk" onClick={() => onNavigate('prerelease')}>
-              all {data.prerelease.unreleased_sprites_count}
+              all {data.prerelease.leaks.unreleased}
             </button>
           </div>
           <div className="grid grid-cols-6 gap-1">

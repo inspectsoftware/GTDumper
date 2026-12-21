@@ -132,6 +132,9 @@ async def test_http_api_and_spa() -> None:
             "/",
             "/api/overview",
             "/api/prerelease",
+            "/api/versions",
+            "/api/storage",
+            "/api/renderers/WeatherRenderers/EmeraldCity/preview",
             "/api/items?q=Immortal&limit=10",
             "/api/items/16578",
             "/api/items/16578/icon.png",
@@ -152,11 +155,11 @@ async def test_http_api_and_spa() -> None:
             elif ep == "/api/overview":
                 j = await resp.json()
                 assert j["items"]["total"] >= 16580
-                assert j["prerelease"]["unreleased_sprites_count"] > 0
+                assert j["prerelease"]["leaks"]["unreleased"] > 0
                 assert j["prerelease"]["cdn_buckets_count"] >= 2
                 print(
                     f"PASS: /api/overview -> {j['items']['total']:,} items, "
-                    f"{j['prerelease']['unreleased_sprites_count']} unreleased pre-release sprites, "
+                    f"{j['prerelease']['leaks']['unreleased']} unreleased pre-release sprites, "
                     f"{j['prerelease']['cdn_buckets_count']} Akamai CDN buckets!"
                 )
     print("PASS: All 14 REST API, PNG streaming & SPA endpoints verified 200 OK!")

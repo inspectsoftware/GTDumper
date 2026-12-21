@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { apiGet, formatBytes } from '../api/client';
+import { Dossiers } from '../components/Dossiers';
 import { Btn, Empty, Loading, Panel, Tag } from '../components/term';
 
 const diffLineCls = (line: string) => {
@@ -13,7 +14,7 @@ const ENTROPY_WIDTH = 16;
 
 export const FeaturesCodeView: React.FC = () => {
   const [data, setData] = useState<any>(null);
-  const [tab, setTab] = useState<'flags' | 'rmlui' | 'binary' | 'diffs'>('flags');
+  const [tab, setTab] = useState<'flags' | 'dossiers' | 'rmlui' | 'binary' | 'diffs'>('flags');
   const [selectedConfig, setSelectedConfig] = useState<string>('FeatureEnableFlags.yaml');
 
   useEffect(() => {
@@ -38,6 +39,7 @@ export const FeaturesCodeView: React.FC = () => {
       <div className="flex flex-wrap gap-2">
         {[
           { id: 'flags', label: `flags+configs ${configKeys.length}` },
+          { id: 'dossiers', label: 'dossiers' },
           { id: 'rmlui', label: `rmlui models ${data.cpp_models?.length || 0}` },
           { id: 'binary', label: `binary ${data.binary_reports?.length || 0}` },
           { id: 'diffs', label: `live diffs ${data.gamedata_diffs?.length || 0}` },
@@ -47,6 +49,8 @@ export const FeaturesCodeView: React.FC = () => {
           </Btn>
         ))}
       </div>
+
+      {tab === 'dossiers' && <Dossiers />}
 
       {tab === 'flags' && (
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-[44ch_1fr]">

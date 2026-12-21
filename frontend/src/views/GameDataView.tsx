@@ -3,6 +3,33 @@ import { apiGet } from '../api/client';
 import { GtColoredText } from '../utils/gtColor';
 import { Btn, Empty, Loading, Panel, Tag, inputCls, num } from '../components/term';
 
+function RendererPreview({ category, name }: { category: string; name: string }) {
+  const [state, setState] = useState<'closed' | 'loading' | 'shown' | 'failed'>('closed');
+  const open = state !== 'closed';
+  return (
+    <div className="mt-2">
+      <Btn active={open} onClick={() => setState(open ? 'closed' : 'loading')} className="text-[12px]">
+        preview
+      </Btn>
+      {state === 'loading' && (
+        <div role="status">
+          <Loading>rendering</Loading>
+        </div>
+      )}
+      {state === 'failed' && <div className="text-dim">no artwork to draw</div>}
+      {(state === 'loading' || state === 'shown') && (
+        <img
+          src={`/api/renderers/${category}/${encodeURIComponent(name)}/preview`}
+          alt={`${name} preview`}
+          onLoad={() => setState('shown')}
+          onError={() => setState('failed')}
+          className={state === 'shown' ? 'checker-bg mt-1 max-w-full border border-line' : 'h-0'}
+        />
+      )}
+    </div>
+  );
+}
+
 export const GameDataView: React.FC = () => {
   const [data, setData] = useState<any>(null);
   const [tab, setTab] = useState<'renderers' | 'buffs' | 'pets' | 'loc' | 'iap' | 'tribute'>('renderers');
@@ -62,7 +89,7 @@ export const GameDataView: React.FC = () => {
           ) : (
             <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
               {renderers.map((r: any) => (
-                <Panel key={r.filename} title={r.name} right={r.origin === 'cache' && <Tag on>cache hotfix</Tag>}>
+                <Panel key={`${rendererCat}/${r.filename}`} title={r.name} right={r.origin === 'cache' && <Tag on>cache hotfix</Tag>}>
                   {r.actions?.length > 0 && (
                     <div className="mb-1 flex flex-wrap gap-1 text-[12px]">
                       {r.actions.map((a: string) => (
@@ -78,6 +105,7 @@ export const GameDataView: React.FC = () => {
                       </div>
                     ))}
                   </div>
+                  <RendererPreview category={rendererCat} name={r.filename} />
                 </Panel>
               ))}
             </div>

@@ -10,20 +10,19 @@ Ingests & monitors `%LOCALAPPDATA%\\Growtopia`:
 
 from __future__ import annotations
 
-import io
 import shutil
 import time
-import zipfile
 from pathlib import Path
 from typing import Any
 
 from ..config import Config
 from ..db import Database
 from ..parsers.binary_diff import analyze_binary_file
-from ..parsers.gamedata import scan_gamedata_root, sha256_file
+from ..parsers.gamedata import RENDERER_CATEGORIES, scan_gamedata_root, sha256_file
 from ..parsers.items_dat import ItemsDatBundle, diff_items_dat, parse_items_dat
 from ..parsers.tribute import diff_player_tribute, parse_player_tribute
 from .client_extractor import latest_extracted_baseline
+from .hotfix import absorb_hotfix_files, files_in_cache_dir, files_in_zip
 
 
 class LocalGrowtopiaEngine:
@@ -37,6 +36,7 @@ class LocalGrowtopiaEngine:
         self._last_items_sha: str = ""
         self._last_tribute_sha: str = ""
         self._last_exe_sha: str = ""
+        self._seen_cache_files: dict[str, tuple[int, int]] = {}
 
     def effective_gt_dir(self) -> Path | None:
         if self.config.gt_dir and self.config.gt_dir.exists():
@@ -48,32 +48,22 @@ class LocalGrowtopiaEngine:
         return self.config.snapshots_dir / "hotfix_cache"
 
     def find_renderer_xml(self, filename: str) -> Path | None:
-        """Resolve the freshest `ItemRenderers/*.xml`, prioritizing live hotfix_cache over CDN & base DMG."""
+        """Newest copy of a renderer XML. `WeatherRenderers/X.xml` looks only there; a bare name tries every category."""
         if not filename:
             return None
-        clean = Path(filename).name
-        if not clean.lower().endswith(".xml"):
-            clean += ".xml"
+        ref = Path(filename.replace("\\", "/"))
+        name = ref.name if ref.suffix.lower() == ".xml" else f"{ref.name}.xml"
+        named = [c for c in RENDERER_CATEGORIES if c == ref.parent.name]
+        return next((found for c in named or RENDERER_CATEGORIES if (found := self._renderer_file(c, name))), None)
 
-        # 1. Live hotfix cache synced from active Growtopia client ALWAYS wins!
-        hf = self.hotfix_cache_dir / "GameData" / "ItemRenderers" / clean
-        if hf.is_file():
-            return hf
-
-        # 2. Local Growtopia cache/GameData, CDN snapshots, and base GameData (pick newest mtime)
-        cands: list[Path] = []
+    def _renderer_file(self, category: str, name: str) -> Path | None:
+        live = self.hotfix_cache_dir / "GameData" / category / name
+        if live.is_file():
+            return live
         gt = self.effective_gt_dir()
-        if gt:
-            for sub in (gt / "cache" / "GameData" / "ItemRenderers" / clean, gt / "GameData" / "ItemRenderers" / clean):
-                if sub.is_file():
-                    cands.append(sub)
-        cdn_root = self.config.snapshots_dir / "cdn"
-        if cdn_root.exists():
-            cands.extend(cdn_root.glob(f"*/cache/GameData/ItemRenderers/{clean}"))
-        if not cands:
-            return None
-        cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        return cands[0]
+        found = [p for p in (gt / "cache" / "GameData" / category / name, gt / "GameData" / category / name) if p.is_file()] if gt else []
+        found += (self.config.snapshots_dir / "cdn").glob(f"*/cache/GameData/{category}/{name}")
+        return max(found, key=lambda p: p.stat().st_mtime, default=None)
 
     def resolve_sheet_path(self, sheet_name: str, prefer_cdn: bool = True) -> Path | None:
         """Resolve the freshest `.rttex` sheet across live hotfix cache, downloaded CDN buckets & local/extracted baselines.
@@ -321,6 +311,8 @@ class LocalGrowtopiaEngine:
         else:
             self.restore_items_bundle()
 
+        alerts.extend(self.diff_local_cache(gt))
+
         # 2. player_tribute.dat
         trib_path = gt / "cache" / "player_tribute.dat"
         if trib_path.exists():
@@ -375,32 +367,21 @@ class LocalGrowtopiaEngine:
         }
 
     def ingest_cache_bundle(self, zip_bytes: bytes) -> dict[str, Any]:
-        """Unpack pushed Growtopia live hotfix `cache/` files into `hotfix_cache/` and refresh GameData."""
-        allowed_roots = ("GameData/", "game/", "interface/", "audio/")
-        hf = self.hotfix_cache_dir
-        hf.mkdir(parents=True, exist_ok=True)
-        updated: list[str] = []
-
-        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                rel = info.filename.replace("\\", "/").lstrip("/")
-                if ".." in rel.split("/") or not rel.startswith(allowed_roots):
-                    continue
-                if info.file_size > 25 * 1024 * 1024:
-                    continue
-                dest = (hf / rel).resolve()
-                if not str(dest).startswith(str(hf.resolve())):
-                    continue
-                raw = zf.read(info.filename)
-                if dest.is_file() and dest.stat().st_size == len(raw) and dest.read_bytes() == raw:
-                    continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(raw)
-                updated.append(rel)
-
+        """Unpack hotfix files pushed from a Growtopia PC, diff them and refresh GameData."""
         gt = self.effective_gt_dir()
+        result = absorb_hotfix_files(
+            self.config, self.db, files_in_zip(zip_bytes), self.hotfix_cache_dir, gt, self.items_bundle
+        )
         if gt and gt.exists():
-            self.gamedata_snapshot = scan_gamedata_root(gt, cache_overlay=hf)
-        return {"ok": True, "updated_count": len(updated), "updated": updated[:40]}
+            self.gamedata_snapshot = scan_gamedata_root(gt, cache_overlay=self.hotfix_cache_dir)
+        updated = result["updated"]
+        return {"ok": True, "updated_count": len(updated), "updated": updated[:40], "alerts": result["alerts"]}
+
+    def diff_local_cache(self, gt: Path) -> list[dict[str, Any]]:
+        """Diff this PC's own hotfix cache, so the desktop app sees live hotfixes without a pusher."""
+        cache_dir = gt / "cache"
+        if gt != self.config.gt_dir or not cache_dir.is_dir():
+            return []
+        files = files_in_cache_dir(cache_dir, self._seen_cache_files)
+        mirror = self.config.snapshots_dir / "local" / "cache"
+        return absorb_hotfix_files(self.config, self.db, files, mirror, gt, self.items_bundle)["alerts"]

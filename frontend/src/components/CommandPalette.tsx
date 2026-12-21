@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiGet, ItemFull } from '../api/client';
+import { VIEWS } from './views';
 
 type Action = 'full-scan' | 'hunt-cdn' | 'poll-telemetry' | 'sync-local';
 
@@ -11,18 +12,6 @@ interface Props {
   onJumpToSheet: (sheetName: string) => void;
   onAction: (action: Action) => void;
 }
-
-const VIEWS = [
-  { id: 'overview', label: 'overview', desc: 'event table, unmapped sprites' },
-  { id: 'prerelease', label: 'radar', desc: 'cdn buckets, unreleased sprites, null_item slots' },
-  { id: 'telemetry', label: 'telemetry', desc: 'server_data.php, betas, players, wotd, stores' },
-  { id: 'items', label: 'items', desc: 'items.dat browser and diff history' },
-  { id: 'sprites', label: 'sprites', desc: 'rttex sheet viewer, unmapped cells' },
-  { id: 'gamedata', label: 'gamedata', desc: 'renderers, buffs, pets, localization, iap, tribute' },
-  { id: 'features', label: 'code', desc: 'feature flags, rmlui models, binary reports' },
-  { id: 'diff', label: 'diff', desc: 'diff items.dat, rttex, binaries, gamedata' },
-  { id: 'automation', label: 'watchers', desc: 'watchers, webhooks, changelog export' },
-];
 
 const ACTIONS: { id: Action; label: string; desc: string }[] = [
   { id: 'hunt-cdn', label: 'hunt cdn', desc: 'probe staging buckets, diff sprite sheets' },

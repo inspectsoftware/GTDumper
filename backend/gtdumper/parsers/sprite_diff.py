@@ -53,6 +53,9 @@ class SpriteCellChange:
         }
 
 
+SPREAD_CELLS = {2: (8, 6), 3: (4, 1), 4: (4, 1), 5: (8, 2), 6: (4, 1), 7: (4, 1), 9: (4, 1), 10: (4, 1)}
+
+
 def _non_empty_count(cell: np.ndarray) -> int:
     # Pixels with alpha > 8 are considered visible artwork
     return int(np.count_nonzero(cell[:, :, 3] > 8))
@@ -278,20 +281,7 @@ def scan_unmapped_sprites(
     neighbor_coords: set[tuple[int, int]] = set()
     for (ax, ay), it_list in direct_map.items():
         spread = max((it.spread_type for it in it_list), default=1)
-        span_x = 1
-        span_y = 1
-        if spread == 2:  # 16-way auto-tile (4x2 or 8x2)
-            span_x, span_y = 8, 2
-        elif spread == 3:  # horizontal 4-tile
-            span_x, span_y = 4, 1
-        elif spread == 4:  # pillar / 4-way
-            span_x, span_y = 4, 1
-        elif spread == 5:  # 2-frame toggle / animated
-            span_x, span_y = 2, 1
-        elif spread == 7:  # 3-frame
-            span_x, span_y = 3, 1
-        elif spread == 9:  # 4-frame
-            span_x, span_y = 4, 1
+        span_x, span_y = SPREAD_CELLS.get(spread, (1, 1))
         # Player wearable sheets frequently store 2-4 frames per row
         if sheet_key.startswith("player_") and "_icon" not in sheet_key:
             span_x = max(span_x, 2)

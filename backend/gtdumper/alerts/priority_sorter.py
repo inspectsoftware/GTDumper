@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..db import Database
+from .leaks import leaked_coords
 
 # Ordered (pattern, human label) rules scanned against item lore / Localization / Hints
 OBTAIN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -620,19 +621,13 @@ def score_gamedata_diff(row: dict[str, Any]) -> dict[str, Any]:
     return {"priority": "P2", "should_ping": False, "reason": "routine gamedata edit"}
 
 
-def find_previously_leaked_coords(db: Database) -> set[tuple[str, int, int]]:
-    """Return `(sheet_basename_lower, tx, ty)` for all cells previously flagged as UNRELEASED_PRE_RELEASE."""
-    rows = db.list_sprite_diffs(classification="UNRELEASED_PRE_RELEASE", limit=1000)
-    return {(Path(r["sheet_name"]).name.lower(), int(r["tx"]), int(r["ty"])) for r in rows}
-
-
 def sort_item_release_batch(
     diff_rows: list[dict[str, Any]],
     db: Database,
     gamedata: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Rank a batch of `item_diffs` by importance and enrich each with how-to-obtain & leak-match info."""
-    leaked_coords = find_previously_leaked_coords(db)
+    previously_leaked = leaked_coords(db)
     ranked: list[dict[str, Any]] = []
 
     for r in diff_rows:
@@ -640,7 +635,7 @@ def sort_item_release_batch(
         was_leaked = False
         if item and item.get("texture"):
             key = (Path(item["texture"]).name.lower(), int(item.get("texture_x") or 0), int(item.get("texture_y") or 0))
-            was_leaked = key in leaked_coords
+            was_leaked = key in previously_leaked
 
         scored = score_item_change(r, item, was_previously_leaked_sprite=was_leaked)
         if scored["priority"] not in ("P0", "P1"):

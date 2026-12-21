@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { apiGet, ItemFull } from '../api/client';
-import { GtColoredText } from '../utils/gtColor';
-import { Btn, Empty, inputCls, Kv, Loading, num, Panel, Tag } from '../components/term';
+import { ItemDetail } from '../components/ItemDetail';
+import { Btn, Empty, inputCls, Loading, num, Panel, Tag } from '../components/term';
+import { UnlockCalendar } from '../components/UnlockCalendar';
 
 interface ItemsViewProps {
   initialItemId?: number | null;
@@ -19,8 +20,8 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ initialItemId, onOpenSheet
   const [total, setTotal] = useState(0);
   const [stats, setStats] = useState<any>({});
   const [loading, setLoading] = useState(true);
-  const [selected, setSelected] = useState<any>(null);
-  const [subTab, setSubTab] = useState<'explorer' | 'diffs'>('explorer');
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [subTab, setSubTab] = useState<'explorer' | 'unlocks' | 'diffs'>('explorer');
   const [diffs, setDiffs] = useState<any[]>([]);
   const [snapshots, setSnapshots] = useState<any[]>([]);
 
@@ -57,15 +58,8 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ initialItemId, onOpenSheet
     }
   }, [subTab]);
 
-  const openDetail = async (id: number) => {
-    const detail = await apiGet(`/api/items/${id}`);
-    setSelected(detail);
-  };
-
   useEffect(() => {
-    if (initialItemId !== null && initialItemId !== undefined) {
-      openDetail(initialItemId);
-    }
+    if (initialItemId !== null && initialItemId !== undefined) setSelectedId(initialItemId);
   }, [initialItemId]);
 
   const rangeLabel = `${total === 0 ? 0 : offset + 1}-${Math.min(offset + limit, total)} of ${num(total)}`;
@@ -78,6 +72,9 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ initialItemId, onOpenSheet
         </Btn>
         <Btn active={subTab === 'diffs'} onClick={() => setSubTab('diffs')}>
           diffs
+        </Btn>
+        <Btn active={subTab === 'unlocks'} onClick={() => setSubTab('unlocks')}>
+          trade unlocks
         </Btn>
         <span className="ml-2 text-hi">items.dat</span>
         <span className="text-dim">v27 · {num(stats.total)} items</span>
@@ -130,7 +127,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ initialItemId, onOpenSheet
         </div>
       )}
 
-      <div className={`grid grid-cols-1 gap-3 ${selected ? 'xl:grid-cols-[minmax(0,1fr)_minmax(0,60ch)]' : ''}`}>
+      <div className={`grid grid-cols-1 gap-3 ${selectedId !== null ? 'xl:grid-cols-[minmax(0,1fr)_minmax(0,60ch)]' : ''}`}>
         {subTab === 'explorer' ? (
           <Panel title="items" right={rangeLabel} bodyClassName="">
             <div className={`${rowCols} inv px-2`}>
@@ -149,9 +146,9 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ initialItemId, onOpenSheet
               items.map((it) => (
                 <button
                   key={it.id}
-                  onClick={() => openDetail(it.id)}
+                  onClick={() => setSelectedId(it.id)}
                   className={`${rowCols} w-full px-2 py-px text-left ${
-                    selected?.item?.id === it.id ? 'bg-sel text-hi' : 'hover:bg-bg2'
+                    selectedId === it.id ? 'bg-sel text-hi' : 'hover:bg-bg2'
                   }`}
                 >
                   <span className="checker-bg flex h-8 w-8 items-center justify-center">
@@ -187,6 +184,8 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ initialItemId, onOpenSheet
               </span>
             </div>
           </Panel>
+        ) : subTab === 'unlocks' ? (
+          <UnlockCalendar onOpenItem={setSelectedId} />
         ) : (
           <div className="min-w-0 space-y-3">
             <Panel title={`snapshots ${snapshots.length}`} bodyClassName="">
@@ -227,124 +226,13 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ initialItemId, onOpenSheet
           </div>
         )}
 
-        {selected && (
-          <Panel
-            title={`#${selected.item.id} ${selected.item.name}`}
-            right={
-              <button onClick={() => setSelected(null)} className="px-1 hover:inv" aria-label="close">
-                ×
-              </button>
-            }
-            className="self-start xl:sticky xl:top-0"
-            bodyClassName="space-y-3 p-2"
-          >
-            <div className="flex gap-3">
-              <div className="checker-bg flex h-16 w-16 shrink-0 items-center justify-center border border-line">
-                <img
-                  src={`/api/items/${selected.item.id}/icon.png?scale=4`}
-                  alt={selected.item.name}
-                  className="pixelated h-16 w-16 object-contain"
-                />
-              </div>
-              <div className="min-w-0 flex-1">
-                <Kv k="id" width="w-[10ch]">
-                  <span className="text-hi">{selected.item.id}</span>
-                </Kv>
-                <Kv k="rarity" width="w-[10ch]">
-                  {selected.item.rarity}
-                  {selected.item.tier && (
-                    <>
-                      {' '}
-                      <Tag on>{selected.item.tier_name}</Tag>
-                    </>
-                  )}
-                </Kv>
-                <Kv k="kind" width="w-[10ch]">
-                  {selected.item.action_name}
-                  {selected.item.clothing_name ? ` / ${selected.item.clothing_name}` : ''} / {selected.item.collision_name}
-                </Kv>
-              </div>
-            </div>
-
-            {selected.item.info && selected.item.info !== 'No info.' && (
-              <div className="border border-line px-2 py-1">
-                <GtColoredText text={selected.item.info} />
-              </div>
-            )}
-
-            {selected.item.flag_names?.length > 0 && (
-              <div className="flex flex-wrap gap-1 text-[12px]">
-                {selected.item.flag_names.map((fl: string) => (
-                  <Tag key={fl}>{fl}</Tag>
-                ))}
-              </div>
-            )}
-
-            <div>
-              {[
-                ['texture', selected.item.texture],
-                ['coords', `(${selected.item.texture_x}, ${selected.item.texture_y})`],
-                ['break hits', String(Math.round((selected.item.break_hits || 0) / 6))],
-                ['grow time', `${selected.item.grow_time}s`],
-                ['max stack', String(selected.item.max_amount)],
-                ['spread', String(selected.item.spread_type)],
-                ['extra file', selected.item.extra_file || '-'],
-                ['renderer', selected.item.renderer_file || '-'],
-                ['hit fx', selected.item.hit_fx_name ? `${selected.item.hit_fx_name} (${selected.item.hit_fx_duration_ms}ms)` : '-'],
-                ['tier', selected.item.tier ? `${selected.item.tier} (${selected.item.tier_name})` : 'standard'],
-              ].map(([k, v]) => (
-                <Kv key={k} k={k} width="w-[12ch]">
-                  {k === 'texture' && onOpenSheet && v ? (
-                    <button
-                      onClick={() => {
-                        setSelected(null);
-                        onOpenSheet(v);
-                      }}
-                      className="lnk text-left"
-                    >
-                      {v} → sheet radar
-                    </button>
-                  ) : (
-                    <span className="text-hi">{v}</span>
-                  )}
-                </Kv>
-              ))}
-            </div>
-
-            {selected.recipe_items?.length > 0 && (
-              <div>
-                <div className="text-dim">recipe</div>
-                {selected.recipe_items.map((r: any) => (
-                  <div key={r.id} className="text-hi">
-                    + #{r.id} {r.name}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {selected.renderer_info && (
-              <div className="border-t border-line pt-2">
-                <div>
-                  <span className="text-dim">renderer </span>
-                  <span className="text-hi">{selected.renderer_info.filename}</span>
-                </div>
-                {selected.renderer_info.actions?.length > 0 && (
-                  <div className="my-1 flex flex-wrap gap-1 text-[12px]">
-                    {selected.renderer_info.actions.map((a: string) => (
-                      <Tag key={a}>{a}</Tag>
-                    ))}
-                  </div>
-                )}
-                <div className="text-[12px]">
-                  {selected.renderer_info.sprites?.slice(0, 8).map((sp: any, idx: number) => (
-                    <div key={idx} className="truncate">
-                      <span className="text-hi">{sp.name}</span> → {sp.file} <span className="text-dim">[{sp.frame}]</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </Panel>
+        {selectedId !== null && (
+          <ItemDetail
+            itemId={selectedId}
+            onClose={() => setSelectedId(null)}
+            onOpenItem={setSelectedId}
+            onOpenSheet={onOpenSheet}
+          />
         )}
       </div>
     </div>

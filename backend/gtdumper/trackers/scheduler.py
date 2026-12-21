@@ -13,11 +13,16 @@ from aiohttp import ClientSession, ClientTimeout, web
 
 from ..alerts.discord_bot import DiscordBot
 from ..alerts.intelligence_tools import check_due_unlock_alerts
+from ..alerts.leaks import LEAK_CLASSES, first_sightings, leak_kind
+from ..alerts.previews import recap_image
+from ..alerts.recap import POSTED_SETTING, build_recap, due_recap, recap_summary
 from ..alerts.webhooks import send_discord_webhook, send_generic_webhook
 from ..config import Config
 from ..db import Database
+from ..maintenance import is_due, run_maintenance
 from .cdn_hunter import hunt_cdn_buckets, scan_bucket_assets_and_diff
 from .client_extractor import sync_bucket_client_baseline
+from .health import HealthMonitor, telemetry_succeeded
 from .local_watcher import LocalGrowtopiaEngine
 from .telemetry import collect_full_telemetry, diff_telemetry, merge_telemetry_fallback
 
@@ -31,6 +36,8 @@ class IntelligenceHub:
         self.config = config
         self.db = db
         self.local = LocalGrowtopiaEngine(config, db)
+        self.health = HealthMonitor(db)
+        self._cache_lock = asyncio.Lock()
         self.ws_clients: set[web.WebSocketResponse] = set()
         self._tasks: list[asyncio.Task[Any]] = []
         self._webhook_locks = {"discord": asyncio.Lock(), "generic": asyncio.Lock()}
@@ -153,11 +160,47 @@ class IntelligenceHub:
             await self.emit_event(a["severity"], a["category"], a["title"], a["summary"], a.get("payload"))
         return alerts
 
+    async def emit_alerts(self, alerts: list[dict[str, Any]]) -> None:
+        for a in alerts:
+            await self.emit_event(a["severity"], a["category"], a["title"], a["summary"], a.get("payload"))
+
     async def ingest_cache_upload(self, zip_bytes: bytes) -> dict[str, Any]:
-        return await asyncio.to_thread(self.local.ingest_cache_bundle, zip_bytes)
+        self.health.mark_ok("pusher")
+        async with self._cache_lock:
+            res = await asyncio.to_thread(self.local.ingest_cache_bundle, zip_bytes)
+        await self.emit_alerts(res["alerts"])
+        return {**res, "alerts": [a["title"] for a in res["alerts"]]}
+
+    async def post_due_recap(self) -> bool:
+        due = await asyncio.to_thread(due_recap, self.config, self.db)
+        if not due:
+            return False
+        recap = await asyncio.to_thread(build_recap, self.config, self.db, self.local.gamedata_snapshot, *due)
+        image = Path("recaps") / f"update_{recap['snapshot_id']}.png"
+        target = self.config.renders_dir / image
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(await recap_image(self, recap))
+        payload = {
+            "snapshot_id": recap["snapshot_id"],
+            "previous_snapshot_id": recap["previous_snapshot_id"],
+            "image": image.as_posix(),
+        }
+        self.db.set_setting(POSTED_SETTING, recap["snapshot_id"])
+        await self.emit_event("UPDATE", "UPDATE_RECAP", recap["title"], recap_summary(recap), payload, image_path=target)
+        return True
+
+    def disabled_sources(self) -> set[str]:
+        toggles = {"telemetry": "watch_telemetry_enabled", "cdn": "watch_cdn_enabled"}
+        return {source for source, setting in toggles.items() if not self.db.get_setting(setting, True)}
+
+    async def check_health(self) -> None:
+        await self.emit_alerts(self.health.check(self.disabled_sources()))
 
     async def ingest_telemetry_push(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         """Ingest a live telemetry snapshot pushed from a residential client (bypasses Cloudflare datacenter blocks)."""
+        self.health.mark_ok("pusher")
+        if telemetry_succeeded(snapshot):
+            self.health.mark_ok("telemetry")
         prev = self.db.get_latest_telemetry()
         curr = merge_telemetry_fallback(prev, snapshot)
         curr["captured_at"] = float(curr.get("captured_at") or time.time())
@@ -188,6 +231,8 @@ class IntelligenceHub:
         try:
             prev = self.db.get_latest_telemetry()
             raw_curr = await collect_full_telemetry(self.config)
+            if telemetry_succeeded(raw_curr):
+                self.health.mark_ok("telemetry")
             curr = merge_telemetry_fallback(prev, raw_curr)
             alerts = diff_telemetry(prev, curr)
             got_fresh_players = bool((raw_curr.get("detail") or {}).get("ok")) and int((raw_curr.get("detail") or {}).get("online_user") or 0) > 0
@@ -244,6 +289,9 @@ class IntelligenceHub:
                 extra_ids=merged_extra,
             )
 
+            if hunt.get("discovered"):
+                self.health.mark_ok("cdn")
+
             for nb in hunt.get("new_buckets", []):
                 sev = "LEAK" if nb["status"] == "UNANNOUNCED_STAGING" else "UPDATE"
                 await self.emit_event(
@@ -276,14 +324,11 @@ class IntelligenceHub:
                         )
 
                     # Emit consolidated or individual leak alerts for pre-release sprite & store banner diffs!
+                    new_cells = first_sightings(self.db, rep.get("new_sprite_diffs", []))
                     unreleased = [
-                        c for c in rep.get("new_sprite_diffs", [])
-                        if c["classification"] in ("UNRELEASED_PRE_RELEASE", "STORE_BANNER_LEAK")
+                        c for c in new_cells if c["classification"] in LEAK_CLASSES and leak_kind(c["sheet_name"]) != "PARTICLE"
                     ]
-                    other_sprites = [
-                        c for c in rep.get("new_sprite_diffs", [])
-                        if c["classification"] not in ("UNRELEASED_PRE_RELEASE", "STORE_BANNER_LEAK")
-                    ]
+                    other_sprites = [c for c in new_cells if c["classification"] not in LEAK_CLASSES]
                     if unreleased:
                         sample = unreleased[0]
                         img_p = (self.config.renders_dir / sample["side_by_side_png"]) if sample.get("side_by_side_png") else None
@@ -419,7 +464,36 @@ class IntelligenceHub:
                     log.exception("unlock check failed")
                 await asyncio.sleep(900)  # Check every 15 minutes
 
+        async def loop_health() -> None:
+            while self._running:
+                await asyncio.sleep(60)
+                try:
+                    await self.check_health()
+                except Exception:
+                    log.exception("health check failed")
+
+        async def loop_recap() -> None:
+            while self._running:
+                await asyncio.sleep(300)
+                try:
+                    await self.post_due_recap()
+                except Exception:
+                    log.exception("update recap failed")
+
+        async def loop_maintenance() -> None:
+            await asyncio.sleep(600)
+            while self._running:
+                try:
+                    if is_due(self.db):
+                        await asyncio.to_thread(run_maintenance, self.config, self.db)
+                except Exception:
+                    log.exception("maintenance failed")
+                await asyncio.sleep(3600)
+
         self._tasks = [
+            asyncio.create_task(loop_health()),
+            asyncio.create_task(loop_maintenance()),
+            asyncio.create_task(loop_recap()),
             asyncio.create_task(loop_local()),
             asyncio.create_task(loop_telemetry()),
             asyncio.create_task(loop_cdn()),

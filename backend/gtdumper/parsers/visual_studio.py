@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -413,12 +414,15 @@ def render_showcase_card_png(
     title: str,
     subtitle: str,
     cards: list[dict[str, Any]],
+    stats: list[tuple[str, str]] | None = None,
 ) -> bytes:
     """Render a branded watermarked Growtopia Uncovered showcase infographic grid PNG (up to 12 items/leaks).
 
     Each card dict expects: `{"label": str, "sub": str, "badge": str, "image": PIL.Image.Image | None}`.
+    `stats` are `(number, caption)` pairs drawn in one row under the title.
     """
     items = cards[:12]
+    stats_h = 54 if stats else 0
     n = max(1, len(items))
     cols = 4 if n >= 7 else (3 if n >= 3 else n)
     rows = math.ceil(n / cols)
@@ -426,10 +430,10 @@ def render_showcase_card_png(
     card_w, card_h = 172, 168
     gap = 12
     pad_x = 18
-    header_h = 62
+    header_h = 62 + stats_h
     footer_h = 46
 
-    board_w = max(440, pad_x * 2 + cols * card_w + (cols - 1) * gap)
+    board_w = max(560 if stats else 440, pad_x * 2 + cols * card_w + (cols - 1) * gap)
     board_h = header_h + rows * card_h + (rows - 1) * gap + 18 + footer_h
 
     canvas = Image.new("RGBA", (board_w, board_h), (10, 14, 22, 255))
@@ -445,11 +449,18 @@ def render_showcase_card_png(
     f_wm_i = _load_font(10, bold=False)
 
     # Header
-    tw, th = _text_size(d, title[:52], f_title)
-    d.text(((board_w - tw) // 2, 12), title[:52], font=f_title, fill=(244, 248, 252, 245))
+    tw, _ = _text_size(d, title[:52], f_title)
+    d.text(((board_w - tw) // 2, 10), title[:52], font=f_title, fill=(244, 248, 252, 245))
     if subtitle:
         sw, _ = _text_size(d, subtitle[:74], f_sub)
-        d.text(((board_w - sw) // 2, 16 + th), subtitle[:74], font=f_sub, fill=(148, 168, 194, 220))
+        d.text(((board_w - sw) // 2, 37), subtitle[:74], font=f_sub, fill=(148, 168, 194, 220))
+    for idx, (number, caption) in enumerate(stats or []):
+        slot_w = (board_w - 2 * pad_x) / len(stats or [])
+        center = pad_x + slot_w * (idx + 0.5)
+        nw, _ = _text_size(d, number, f_title)
+        cw, _ = _text_size(d, caption, f_meta)
+        d.text((center - nw / 2, 58), number, font=f_title, fill=(244, 248, 252, 245))
+        d.text((center - cw / 2, 84), caption, font=f_meta, fill=(148, 168, 194, 220))
 
     # Cards grid
     for idx, c in enumerate(items):
@@ -524,9 +535,13 @@ def render_showcase_card_png(
 
 def render_player_chart_png(
     history: list[dict[str, Any]],
-    latest: dict[str, Any] | None = None,
+    hours: float = 24,
+    now: float | None = None,
 ) -> bytes:
-    """Render a crisp dark-terminal 24h online players sparkline/area chart PNG (pure Pillow, zero matplotlib)."""
+    """Player chart PNG whose x axis spans exactly the last `hours`; gaps in the data stay gaps."""
+    end_ts = now or time.time()
+    start_ts = end_ts - hours * 3600
+    gap_s = max(900.0, hours * 3600 / 48)
     w, h = 680, 250
     footer_h = 36
     img = Image.new("RGBA", (w, h), (10, 14, 22, 255))
@@ -538,7 +553,7 @@ def render_player_chart_png(
     f_wm = _load_font(10, bold=True)
 
     # Sort chronologically oldest -> newest, keep valid player counts
-    pts = [r for r in reversed(history) if int(r.get("online_users") or 0) > 0]
+    pts = [r for r in reversed(history) if int(r.get("online_users") or 0) > 0 and float(r["created_at"]) >= start_ts]
     if not pts:
         d.text((24, 90), "Waiting for online player telemetry samples...", font=f_hdr, fill=(180, 195, 215, 220))
     else:
@@ -550,7 +565,7 @@ def render_player_chart_png(
         y_max = hi + int(span * 0.15)
 
         d.text((18, 12), f"GROWTOPIA LIVE PLAYERS: {curr:,}", font=f_hdr, fill=(242, 246, 252, 245))
-        stats_txt = f"Peak: {hi:,}   Low: {lo:,}   Samples: {len(vals)}"
+        stats_txt = f"Last {hours:g}h   Peak: {hi:,}   Low: {lo:,}"
         sw, _ = _text_size(d, stats_txt, f_sub)
         d.text((w - sw - 18, 14), stats_txt, font=f_sub, fill=(155, 175, 200, 220))
 
@@ -570,21 +585,31 @@ def render_player_chart_png(
 
         # Plot coordinates
         coords: list[tuple[int, int]] = []
-        n = len(vals)
-        for idx, v in enumerate(vals):
-            x = px0 + int((idx / max(1, n - 1)) * (px1 - px0 - 6)) + 3 if n > 1 else (px0 + px1) // 2
+        for r, v in zip(pts, vals):
+            elapsed = min(1.0, (float(r["created_at"]) - start_ts) / (end_ts - start_ts))
+            x = px0 + int(elapsed * (px1 - px0 - 6)) + 3
             y = py1 - int(((v - y_min) / max(1, y_max - y_min)) * (py1 - py0 - 10)) - 5
             coords.append((x, y))
 
         # Translucent area fill
-        if len(coords) >= 2:
-            poly = [(coords[0][0], py1 - 1)] + coords + [(coords[-1][0], py1 - 1)]
-            overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            od = ImageDraw.Draw(overlay)
-            od.polygon(poly, fill=(180, 215, 250, 42))
-            img.alpha_composite(overlay, (0, 0))
-            d = ImageDraw.Draw(img)
-            d.line(coords, fill=(225, 238, 252, 245), width=2)
+        runs: list[list[tuple[int, int]]] = []
+        for idx, point in enumerate(coords):
+            if idx == 0 or float(pts[idx]["created_at"]) - float(pts[idx - 1]["created_at"]) > gap_s:
+                runs.append([])
+            runs[-1].append(point)
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        od = ImageDraw.Draw(overlay)
+        for run in runs:
+            if len(run) >= 2:
+                od.polygon([(run[0][0], py1 - 1)] + run + [(run[-1][0], py1 - 1)], fill=(180, 215, 250, 42))
+        img.alpha_composite(overlay, (0, 0))
+        d = ImageDraw.Draw(img)
+        for run in runs:
+            if len(run) >= 2:
+                d.line(run, fill=(225, 238, 252, 245), width=2)
+            else:
+                x, y = run[0]
+                d.ellipse([x - 1, y - 1, x + 1, y + 1], fill=(225, 238, 252, 245))
 
         # Highlight maintenance points in coral + latest point bright dot
         for idx, r in enumerate(pts):
@@ -595,8 +620,9 @@ def render_player_chart_png(
         d.ellipse([lx - 4, ly - 4, lx + 4, ly + 4], fill=(255, 255, 255, 255))
 
         # X-axis start/end timestamps (UTC)
-        t_start = datetime.fromtimestamp(float(pts[0]["created_at"]), timezone.utc).strftime("%H:%M UTC")
-        t_end = datetime.fromtimestamp(float(pts[-1]["created_at"]), timezone.utc).strftime("%H:%M UTC")
+        axis_format = "%b %d %H:%M UTC"
+        t_start = datetime.fromtimestamp(start_ts, timezone.utc).strftime(axis_format)
+        t_end = datetime.fromtimestamp(end_ts, timezone.utc).strftime(axis_format)
         d.text((px0, py1 + 5), t_start, font=f_ax, fill=(140, 160, 185, 200))
         ew, _ = _text_size(d, t_end, f_ax)
         d.text((px1 - ew, py1 + 5), t_end, font=f_ax, fill=(140, 160, 185, 200))

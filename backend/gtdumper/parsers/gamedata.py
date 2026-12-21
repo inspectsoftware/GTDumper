@@ -13,6 +13,8 @@ from typing import Any
 
 import yaml
 
+from .item_animator import _parse_int_pair, _parse_tex_size, _parse_xml_lenient
+
 # Regex patterns for RmlUi C++ feature & code-binding extraction
 RE_DATA_MODEL = re.compile(r'data-model\s*=\s*"([^"]+)"')
 RE_DATA_EVENT = re.compile(r'data-event-([a-zA-Z0-9_-]+)\s*=\s*"([^"]+)"')
@@ -46,6 +48,34 @@ def parse_yaml_config(path: Path) -> dict[str, Any]:
     }
 
 
+def renderer_cells(root: ET.Element) -> list[list[Any]]:
+    """Every `[file, x, y, width, height]` pixel rectangle a renderer draws, animation frames included."""
+    cells: list[list[Any]] = []
+    sprites: dict[str, tuple[str, int, int]] = {}
+
+    def add(sprite: str, frame: str | None) -> None:
+        file, width, height = sprites[sprite]
+        x, y = _parse_int_pair(frame, (0, 0))
+        cell = [file, x * width, y * height, width, height]
+        if cell not in cells:
+            cells.append(cell)
+
+    for sp in root.iter("Sprite"):
+        name, file = sp.attrib.get("name", ""), sp.attrib.get("fileName", "")
+        if name and file and (sp.attrib.get("textureSize") or sp.attrib.get("frame")):
+            width, height = _parse_tex_size(sp.attrib.get("textureSize"))
+            sprites[name] = (file, width, height)
+            add(name, sp.attrib.get("frame"))
+    for anim in root.iter("SpriteAnimation"):
+        if anim.attrib.get("sprite") in sprites:
+            for frame in anim.findall("Frame"):
+                add(anim.attrib["sprite"], frame.text)
+    return cells
+
+
+RENDERER_CATEGORIES = ("ItemRenderers", "TileRenderers", "NPCRenderers", "WeatherRenderers", "WorldRenderers")
+
+
 def parse_renderer_xml(path: Path, category: str = "ItemRenderers") -> dict[str, Any]:
     """Parse any Growtopia *Renderer XML (Item, Tile, NPC, Weather, World)."""
     raw = path.read_text(encoding="utf-8", errors="replace")
@@ -54,11 +84,13 @@ def parse_renderer_xml(path: Path, category: str = "ItemRenderers") -> dict[str,
     actions: set[str] = set()
     sounds: set[str] = set()
     animations: list[str] = []
+    cells: list[list[Any]] = []
     root_tag = ""
 
     try:
-        root = ET.fromstring(raw)
+        root = _parse_xml_lenient(raw)
         root_tag = root.tag
+        cells = renderer_cells(root)
         for sp in root.iter("Sprite"):
             sprites.append({
                 "name": sp.attrib.get("name", ""),
@@ -99,6 +131,7 @@ def parse_renderer_xml(path: Path, category: str = "ItemRenderers") -> dict[str,
         "actions": sorted(actions),
         "animations": sorted(set(animations)),
         "sounds": sorted(sounds),
+        "cells": cells,
     }
 
 
@@ -261,15 +294,8 @@ def scan_gamedata_root(gt_root: Path, cache_overlay: Path | None = None) -> dict
         configs[rel] = cfg
 
     # 2. Renderers across all 5 renderer categories
-    renderer_cats = [
-        "ItemRenderers",
-        "TileRenderers",
-        "NPCRenderers",
-        "WeatherRenderers",
-        "WorldRenderers",
-    ]
     renderers: dict[str, list[dict[str, Any]]] = {}
-    for cat in renderer_cats:
+    for cat in RENDERER_CATEGORIES:
         entries: list[dict[str, Any]] = []
         for rel, (p, origin) in collect_files(gd_base, gd_cache, cat, "*.xml").items():
             rec = parse_renderer_xml(p, category=cat)

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiGet, apiPost, connectEventSocket, OverviewData, timeAgo } from './api/client';
 import { CommandPalette } from './components/CommandPalette';
+import { quietTrackers } from './components/Health';
 import { Meter, num } from './components/term';
+import { viewKey, VIEWS } from './components/views';
 import { AutomationView } from './views/AutomationView';
 import { DiffStudioView } from './views/DiffStudioView';
 import { FeaturesCodeView } from './views/FeaturesCodeView';
@@ -11,20 +13,9 @@ import { OverviewView } from './views/OverviewView';
 import { PreReleaseView } from './views/PreReleaseView';
 import { SpritesView } from './views/SpritesView';
 import { TelemetryView } from './views/TelemetryView';
+import { UpdatesView } from './views/UpdatesView';
 
 export type Action = 'full-scan' | 'hunt-cdn' | 'poll-telemetry' | 'sync-local';
-
-const VIEWS = [
-  { id: 'overview', label: 'overview' },
-  { id: 'prerelease', label: 'radar' },
-  { id: 'telemetry', label: 'telemetry' },
-  { id: 'items', label: 'items' },
-  { id: 'sprites', label: 'sprites' },
-  { id: 'gamedata', label: 'gamedata' },
-  { id: 'features', label: 'code' },
-  { id: 'diff', label: 'diff' },
-  { id: 'automation', label: 'watchers' },
-];
 
 const FKEYS: { key: string; action: Action; label: string }[] = [
   { key: 'F2', action: 'hunt-cdn', label: 'hunt cdn' },
@@ -124,7 +115,7 @@ export const App: React.FC = () => {
         return;
       }
       if (paletteOpen || isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return;
-      const view = VIEWS[Number(e.key) - 1];
+      const view = VIEWS.find((_, i) => viewKey(i) === e.key);
       if (view) navigate(view.id);
     };
     window.addEventListener('keydown', onKey);
@@ -139,15 +130,16 @@ export const App: React.FC = () => {
         <nav className="flex w-[24ch] shrink-0 flex-col border-r border-line py-1">
           {VIEWS.map((v, i) => {
             const active = tab === v.id;
-            const count = v.id === 'prerelease' ? overview?.prerelease.unreleased_sprites_count : undefined;
+            const count = v.id === 'prerelease' ? overview?.prerelease.leaks.unreleased : undefined;
             return (
               <button
                 key={v.id}
                 onClick={() => navigate(v.id)}
+                aria-current={active ? 'page' : undefined}
                 className={`flex justify-between px-2 text-left ${active ? 'inv' : 'hover:bg-bg2'}`}
               >
                 <span>
-                  <span className={active ? '' : 'text-dim'}>{i + 1} </span>
+                  <span className={active ? '' : 'text-dim'}>{viewKey(i)} </span>
                   {v.label}
                 </span>
                 {count ? <span>{count}</span> : null}
@@ -161,7 +153,7 @@ export const App: React.FC = () => {
 
         <main className="min-w-0 flex-1 overflow-auto">
           {tab === 'overview' && <OverviewView data={overview} onNavigate={navigate} onOpenSheet={jumpToSheet} />}
-          {tab === 'prerelease' && <PreReleaseView onOpenSheet={jumpToSheet} />}
+          {tab === 'prerelease' && <PreReleaseView onOpenSheet={jumpToSheet} onOpenItem={jumpToItem} />}
           {tab === 'items' && <ItemsView initialItemId={jumpItemId} onOpenSheet={jumpToSheet} />}
           {tab === 'sprites' && <SpritesView initialSheet={jumpSheet} />}
           {tab === 'features' && <FeaturesCodeView />}
@@ -169,6 +161,7 @@ export const App: React.FC = () => {
           {tab === 'telemetry' && <TelemetryView />}
           {tab === 'diff' && <DiffStudioView />}
           {tab === 'automation' && <AutomationView />}
+          {tab === 'updates' && <UpdatesView onOpenItem={jumpToItem} />}
         </main>
       </div>
 
@@ -180,11 +173,11 @@ export const App: React.FC = () => {
           </button>
         ))}
         {toast ? (
-          <span className="inv ml-2 truncate px-2">
+          <span role="status" className="inv ml-2 truncate px-2">
             » {toast.title} — {toast.summary}
           </span>
         ) : (
-          <span className="px-2 text-dim">1-9 views · ^K search · alt+←/→ back/fwd</span>
+          <span className="px-2 text-dim">0-9 views · ^K search · alt+←/→ back/fwd</span>
         )}
       </footer>
 
@@ -205,14 +198,15 @@ function Header({ data, wsUp }: { data: OverviewData | null; wsUp: boolean }) {
   const gt1 = data.telemetry?.server_data?.growtopia1;
   const gt2 = data.telemetry?.server_data?.growtopia2;
   const pre = data.prerelease;
+  const quiet = quietTrackers(data.health);
   return (
     <div className="grid shrink-0 grid-cols-1 gap-x-8 px-3 py-1 lg:grid-cols-2">
       <div>
         <Meter
           label="Leak"
-          value={pre.unreleased_sprites_count}
-          max={pre.total_sprite_diffs}
-          note={`${pre.unreleased_sprites_count}/${pre.total_sprite_diffs} diffs unmapped`}
+          value={pre.leaks.unreleased}
+          max={pre.leaks.total}
+          note={`${pre.leaks.unreleased} unreleased, ${pre.leaks.released} released since`}
         />
         <Meter
           label="Stage"
@@ -233,9 +227,10 @@ function Header({ data, wsUp }: { data: OverviewData | null; wsUp: boolean }) {
           <span className="text-hi">{num(data.telemetry?.detail?.online_user)}</span>
           <span className="text-dim">  Maint: </span>
           {gt1?.maint_active ? <span className="inv">ON</span> : 'off'}
-          <span className="text-dim">  Client: </span>v{data.telemetry?.stores?.ios?.version ?? '—'}
+          <span className="text-dim">  Client: </span>ios {data.telemetry?.stores?.ios?.version || '—'} / android {data.telemetry?.stores?.android?.version || '—'}
           <span className="text-dim">  WS: </span>
           {wsUp ? 'up' : <span className="inv">DOWN</span>}
+          {quiet.length > 0 && <span className="inv ml-2 px-1">QUIET: {quiet.map((h) => h.label).join(', ')}</span>}
         </div>
         <div className="truncate">
           <span className="text-dim">GT1: </span>

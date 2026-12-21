@@ -53,6 +53,7 @@ export function Btn({
 }: React.ButtonHTMLAttributes<HTMLButtonElement> & { active?: boolean }) {
   return (
     <button
+      aria-pressed={active}
       {...props}
       className={`border px-2 disabled:opacity-40 ${
         active ? 'inv border-hi' : 'border-line hover:border-hi hover:text-hi'

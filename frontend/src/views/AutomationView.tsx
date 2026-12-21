@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { apiGet, apiPost } from '../api/client';
+import { apiGet, apiPost, TrackerHealth } from '../api/client';
+import { HealthList } from '../components/Health';
+import { StoragePanel } from '../components/StoragePanel';
 import { Btn, Loading, Panel, inputCls } from '../components/term';
 
 export const AutomationView: React.FC = () => {
@@ -7,8 +9,10 @@ export const AutomationView: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [customBucketsText, setCustomBucketsText] = useState('');
+  const [health, setHealth] = useState<TrackerHealth[] | null>(null);
 
   useEffect(() => {
+    apiGet<{ health: TrackerHealth[] }>('/api/telemetry').then((res) => setHealth(res.health), () => {});
     apiGet('/api/settings').then((res) => {
       setSettings(res.settings);
       setCustomBucketsText((res.settings.custom_cdn_buckets || []).join(', '));
@@ -150,8 +154,18 @@ export const AutomationView: React.FC = () => {
             </Btn>
             <Btn onClick={testWebhook}>test discord</Btn>
           </div>
-          {statusMsg && <div className="text-hi">{statusMsg}</div>}
+          <div role="status" className="text-hi">
+            {statusMsg}
+          </div>
         </Panel>
+
+        <StoragePanel settings={settings} onChange={setSettings} onSave={save} saving={saving} />
+
+        {health && (
+          <Panel title="tracker health" className="self-start">
+            <HealthList health={health} />
+          </Panel>
+        )}
       </div>
     </div>
   );

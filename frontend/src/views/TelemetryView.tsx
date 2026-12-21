@@ -1,6 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { apiGet, apiPost, formatBytes } from '../api/client';
+import { HealthList } from '../components/Health';
 import { Btn, Kv, Loading, Panel, num } from '../components/term';
+
+interface PlayerSample {
+  created_at: number;
+  online_users: number;
+}
+
+const DAY_S = 86400;
+const GAP_S = 1800;
+
+function splitAtGaps(samples: PlayerSample[]): PlayerSample[][] {
+  const runs: PlayerSample[][] = [];
+  for (const s of samples) {
+    const run = runs.at(-1);
+    if (run && s.created_at - run[run.length - 1].created_at <= GAP_S) run.push(s);
+    else runs.push([s]);
+  }
+  return runs;
+}
 
 export const TelemetryView: React.FC = () => {
   const [data, setData] = useState<any>(null);
@@ -36,19 +55,18 @@ export const TelemetryView: React.FC = () => {
   const ios = latest.stores?.ios;
   const win = latest.stores?.windows;
   const mac = latest.stores?.macos;
-  const history = [...(data.history || [])].reverse();
-
-  const counts = history.map((h: any) => h.online_users || 0);
-  const maxU = Math.max(...counts, 1);
-  const minU = Math.min(...counts, 0);
+  const android = latest.stores?.android;
+  const samples: PlayerSample[] = [...(data.history || [])].reverse();
+  const counts = samples.map((h) => h.online_users);
+  const maxU = Math.max(...counts, 0);
+  const minU = counts.length ? Math.min(...counts) : 0;
   const span = Math.max(maxU - minU, 1);
-  const points = counts
-    .map((c: number, i: number) => {
-      const x = counts.length > 1 ? (i / (counts.length - 1)) * 600 : 300;
-      const y = 110 - ((c - minU) / span) * 90;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
+  const end = Date.now() / 1000;
+  const at = (h: PlayerSample) => ({
+    x: Math.max(0, 1 - (end - h.created_at) / DAY_S) * 600,
+    y: 110 - ((h.online_users - minU) / span) * 90,
+  });
+  const runs = splitAtGaps(samples);
 
   return (
     <div className="space-y-3 p-3">
@@ -63,19 +81,37 @@ export const TelemetryView: React.FC = () => {
       </div>
 
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-        <Panel title="players online" right={<span className="text-hi">{num(det?.online_user)}</span>} className="lg:col-span-7">
-          <svg viewBox="0 0 600 120" preserveAspectRatio="none" className="h-32 w-full">
+        <Panel title="players online, last 24 h" right={<span className="text-hi">{num(det?.online_user)}</span>} className="lg:col-span-7">
+          <svg
+            viewBox="0 0 600 120"
+            preserveAspectRatio="none"
+            className="h-32 w-full"
+            role="img"
+            aria-label={
+              samples.length
+                ? `Players online over the last 24 hours, between ${num(minU)} and ${num(maxU)}`
+                : 'No player samples in the last 24 hours'
+            }
+          >
             {[20, 65, 110].map((y) => (
               <line key={y} x1="0" x2="600" y1={y} y2={y} className="stroke-line" strokeWidth="1" vectorEffect="non-scaling-stroke" />
             ))}
-            <polyline fill="none" className="stroke-hi" strokeWidth="1.5" vectorEffect="non-scaling-stroke" points={points} />
-            {counts.length === 1 && <circle cx="300" cy="60" r="3" className="fill-hi" />}
+            {runs.map((run) => (
+              <polyline
+                key={run[0].created_at}
+                fill="none"
+                className="stroke-hi"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
+                points={(run.length > 1 ? run : [run[0], run[0]]).map((h) => `${at(h).x.toFixed(1)},${at(h).y.toFixed(1)}`).join(' ')}
+              />
+            ))}
           </svg>
           <div className="flex justify-between text-[11px] text-dim">
-            <span>{history.length} samples</span>
-            <span>
-              min {num(minU)} max {num(maxU)}
-            </span>
+            <span>24 h ago</span>
+            <span>{samples.length ? `min ${num(minU)} max ${num(maxU)}` : 'no samples in this period'}</span>
+            <span>now</span>
           </div>
         </Panel>
 
@@ -94,7 +130,13 @@ export const TelemetryView: React.FC = () => {
         </Panel>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+      {data.health && (
+        <Panel title="tracker health">
+          <HealthList health={data.health} />
+        </Panel>
+      )}
+
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
         <Panel title={`ios app store v${ios?.version ?? ''}`}>
           <Kv k="released" width="w-[10ch]">
             {ios?.release_date ? new Date(ios.release_date).toLocaleString() : '—'}
@@ -105,6 +147,17 @@ export const TelemetryView: React.FC = () => {
           <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap border border-line p-2 text-[12px]">
             {ios?.release_notes || 'no release notes'}
           </pre>
+        </Panel>
+
+        <Panel title={`android google play ${android?.version ? `v${android.version}` : ''}`}>
+          <Kv k="updated" width="w-[10ch]">
+            {android?.updated_on || '—'}
+          </Kv>
+          {android?.store_url && (
+            <a href={android.store_url} target="_blank" rel="noreferrer" className="lnk">
+              store page →
+            </a>
+          )}
         </Panel>
 
         {[

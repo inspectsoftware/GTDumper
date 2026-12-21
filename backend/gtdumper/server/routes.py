@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,10 +20,15 @@ from ..alerts.intelligence_tools import (
     build_splice_tree,
     scan_trade_lock_calendar,
 )
+from ..alerts.leaks import collect_leaks, count_leaks, filter_leaks, group_probable_items
+from ..alerts.previews import recap_image, renderer_preview
 from ..alerts.priority_sorter import infer_how_to_obtain, infer_release_status
+from ..alerts.recap import build_recap, recap_markdown, recap_summary
 from ..alerts.webhooks import send_discord_webhook
+from ..maintenance import DEFAULTS as MAINTENANCE_DEFAULTS
+from ..maintenance import run_maintenance, storage_report
 from ..parsers.binary_diff import analyze_binary_bytes, diff_binaries
-from ..parsers.gamedata import diff_gamedata_dirs
+from ..parsers.gamedata import RENDERER_CATEGORIES, diff_gamedata_dirs
 from ..parsers.item_animator import parse_item_renderer_full, render_renderer_gif, render_standard_item_gif
 from ..parsers.items_dat import diff_items_dat, parse_items_dat_bytes
 from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
@@ -30,6 +36,9 @@ from ..parsers.showitem_renderer import _load_official_icon, render_showitem_she
 from ..parsers.sprite_diff import diff_rttex_sheets, scan_unmapped_sprites
 from ..parsers.visual_studio import render_player_chart_png
 from ..trackers.scheduler import IntelligenceHub
+from ..trackers.versions import UnknownVersion, compare_versions, list_versions
+
+log = logging.getLogger("gtdumper.server")
 
 # Lightweight LRU-style sheet cache (sheet_path + mtime -> decoded PIL Image)
 _SHEET_CACHE: dict[tuple[str, float], Image.Image] = {}
@@ -70,6 +79,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         if not cfg.ingest_key or not hmac.compare_digest(request.headers.get("Authorization", "").encode(), expected):
             raise web.HTTPForbidden()
         data = await request.read()
+        hub.health.mark_ok("pusher")
         try:
             alerts = await hub.ingest_items_upload(data)
         except Exception as e:
@@ -103,13 +113,12 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         telemetry = db.get_latest_telemetry()
         item_stats = db.get_items_stats()
         buckets = db.list_cdn_buckets()
-        unreleased = db.list_sprite_diffs(classification="UNRELEASED_PRE_RELEASE", limit=12)
-        all_sprite_diffs = db.list_sprite_diffs(limit=200)
+        leaks = await asyncio.to_thread(collect_leaks, db, hub.local.gamedata_snapshot)
+        leak_counts = count_leaks(leaks)
         gd_diffs = db.list_gamedata_diffs(limit=20)
         events = db.list_events(limit=35)
         snaps = db.list_snapshots(kind="items_dat", limit=5)
 
-        unreleased_count = sum(1 for d in all_sprite_diffs if d["classification"] == "UNRELEASED_PRE_RELEASE")
         staging_buckets = [b for b in buckets if not b["is_live_installer"]]
 
         return web.json_response({
@@ -122,15 +131,15 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
                 "latest_snapshot": snaps[0] if snaps else None,
             },
             "prerelease": {
-                "unreleased_sprites_count": unreleased_count,
-                "total_sprite_diffs": len(all_sprite_diffs),
+                "leaks": leak_counts,
                 "cdn_buckets_count": len(buckets),
                 "staging_buckets_count": len(staging_buckets),
                 "gamedata_diffs_count": len(gd_diffs),
-                "recent_unreleased": unreleased,
+                "recent_unreleased": filter_leaks(leaks, status="UNRELEASED", kind="SPRITE")[:12],
                 "buckets": buckets,
             },
             "gamedata_counts": hub.local.gamedata_snapshot.get("counts", {}),
+            "health": hub.health.report(hub.disabled_sources()),
             "events": events,
             "ws_clients": len(hub.ws_clients),
         })
@@ -203,13 +212,17 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
     # ---------------- Pre-Release Leak Radar ----------------
     async def api_prerelease(request: web.Request) -> web.Response:
         buckets = db.list_cdn_buckets()
-        sprite_diffs = db.list_sprite_diffs(limit=300)
+        gamedata = hub.local.gamedata_snapshot
+        leaks = await asyncio.to_thread(collect_leaks, db, gamedata)
+        groups = await asyncio.to_thread(group_probable_items, db, gamedata)
         gd_diffs = db.list_gamedata_diffs(limit=100)
         null_items = db.query_items(filter_mode="null", limit=200)["items"]
         cdn_assets = db.list_cdn_assets(only_200=True)
         return web.json_response({
             "buckets": buckets,
-            "sprite_diffs": sprite_diffs,
+            "leaks": leaks,
+            "leak_counts": count_leaks(leaks),
+            "groups": groups,
             "gamedata_diffs": gd_diffs,
             "null_placeholders": null_items,
             "cdn_assets": cdn_assets[:200],
@@ -366,8 +379,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         return web.json_response({"dossiers": dos, "count": len(dos)})
 
     async def api_telemetry_chart(request: web.Request) -> web.Response:
-        hist = db.list_telemetry_history(limit=120)
-        png = await asyncio.to_thread(render_player_chart_png, hist, db.get_latest_telemetry())
+        png = await asyncio.to_thread(render_player_chart_png, db.telemetry_series(hours=24))
         return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "public, max-age=60"})
 
     async def api_item_icon(request: web.Request) -> web.Response:
@@ -526,8 +538,83 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
     async def api_telemetry(request: web.Request) -> web.Response:
         return web.json_response({
             "latest": db.get_latest_telemetry(),
-            "history": db.list_telemetry_history(limit=150),
+            "history": db.telemetry_series(hours=24),
+            "health": hub.health.report(hub.disabled_sources()),
         })
+
+    def _version_param(request: web.Request, name: str) -> int | None:
+        raw = request.query.get(name, "")
+        if raw and not raw.isdigit():
+            raise web.HTTPBadRequest(text=f"{name} must be a version id")
+        return int(raw) if raw else None
+
+    async def api_versions(request: web.Request) -> web.Response:
+        return web.json_response({"versions": await asyncio.to_thread(list_versions, cfg, db)})
+
+    async def api_compare_versions(request: web.Request) -> web.Response:
+        old, new = _version_param(request, "old"), _version_param(request, "new")
+        if old is None or new is None:
+            raise web.HTTPBadRequest(text="Pass both old and new version ids")
+        try:
+            return web.json_response(await asyncio.to_thread(compare_versions, cfg, db, old, new))
+        except UnknownVersion as exc:
+            raise web.HTTPNotFound(text=str(exc))
+
+    async def _recap(request: web.Request) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(build_recap, cfg, db, hub.local.gamedata_snapshot, _version_param(request, "version"))
+        except UnknownVersion as exc:
+            raise web.HTTPNotFound(text=str(exc))
+
+    async def api_recap(request: web.Request) -> web.Response:
+        recap = await _recap(request)
+        items = [{k: v for k, v in item.items() if k != "item"} for item in recap["items"]]
+        return web.json_response({**recap, "items": items, "summary": recap_summary(recap)})
+
+    async def api_recap_image(request: web.Request) -> web.Response:
+        png = await recap_image(hub, await _recap(request))
+        return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "public, max-age=300"})
+
+    async def api_recap_markdown(request: web.Request) -> web.Response:
+        return web.Response(text=recap_markdown(await _recap(request)), content_type="text/markdown")
+
+    preview_lock = asyncio.Lock()
+
+    async def api_renderer_preview(request: web.Request) -> web.Response:
+        category, name = request.match_info["category"], request.match_info["name"]
+        path = hub.local.find_renderer_xml(f"{category}/{name}") if category in RENDERER_CATEGORIES else None
+        if path is None:
+            raise web.HTTPNotFound(text="Unknown renderer")
+        folder = cfg.renders_dir / "previews"
+        stem = f"{category}_{path.stem}"
+        fresh = f"{stem}_{path.stat().st_mtime_ns}"
+        async with preview_lock:
+            cached = next(folder.glob(f"{fresh}.*"), None)
+            if cached is None:
+                try:
+                    preview = await renderer_preview(hub, path)
+                except Exception:
+                    log.exception("renderer preview failed for %s", path)
+                    preview = None
+                if preview is None:
+                    raise web.HTTPNotFound(text="This renderer has no drawable artwork")
+                folder.mkdir(parents=True, exist_ok=True)
+                for outdated in folder.glob(f"{stem}_[0-9]*.*"):
+                    outdated.unlink(missing_ok=True)
+                cached = folder / f"{fresh}.{preview[1].split('/')[1]}"
+                cached.write_bytes(preview[0])
+        return web.Response(
+            body=await asyncio.to_thread(cached.read_bytes),
+            content_type=f"image/{cached.suffix[1:]}",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    async def api_storage(request: web.Request) -> web.Response:
+        return web.json_response(await asyncio.to_thread(storage_report, cfg, db))
+
+    async def api_run_maintenance(request: web.Request) -> web.Response:
+        _require_admin(request)
+        return web.json_response(await asyncio.to_thread(run_maintenance, cfg, db))
 
     # ---------------- Diff Studio (Upload & Compare Anything!) ----------------
     async def api_diff_items_upload(request: web.Request) -> web.Response:
@@ -616,6 +703,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         "generic_webhook_url": "",
         "webhook_severities": ["LEAK", "CRITICAL", "FEATURE", "UPDATE"],
         "custom_cdn_buckets": [],
+        **MAINTENANCE_DEFAULTS,
     }
 
     async def api_get_settings(request: web.Request) -> web.Response:
@@ -655,7 +743,8 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         ios_v = tel.get("stores", {}).get("ios", {}).get("version", "?")
         win_b = tel.get("stores", {}).get("windows", {}).get("cdn_bucket", "?")
         buckets = db.list_cdn_buckets()
-        unrel = db.list_sprite_diffs(classification="UNRELEASED_PRE_RELEASE", limit=100)
+        leaks = await asyncio.to_thread(collect_leaks, db, hub.local.gamedata_snapshot)
+        unrel = filter_leaks(leaks, status="UNRELEASED", kind="SPRITE")
         gd_diffs = db.list_gamedata_diffs(limit=50)
         item_diffs = db.list_item_diffs(limit=50)
 
@@ -716,6 +805,14 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
     app.router.add_get("/api/gamedata", api_gamedata)
     app.router.add_get("/api/features", api_features)
     app.router.add_get("/api/telemetry", api_telemetry)
+    app.router.add_get("/api/versions", api_versions)
+    app.router.add_get("/api/versions/compare", api_compare_versions)
+    app.router.add_get("/api/recap", api_recap)
+    app.router.add_get("/api/recap.png", api_recap_image)
+    app.router.add_get("/api/recap.md", api_recap_markdown)
+    app.router.add_get("/api/renderers/{category}/{name}/preview", api_renderer_preview)
+    app.router.add_get("/api/storage", api_storage)
+    app.router.add_post("/api/actions/maintenance", api_run_maintenance)
 
     app.router.add_post("/api/ingest/items-dat", api_ingest_items_dat)
     app.router.add_post("/api/ingest/cache-bundle", api_ingest_cache_bundle)

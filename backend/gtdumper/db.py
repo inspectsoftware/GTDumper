@@ -11,6 +11,8 @@ from typing import Any
 
 from .parsers.items_dat import ItemsDatBundle
 
+FEED_TABLES = ("events", "sprite_diffs", "gamedata_diffs", "item_diffs")
+
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
@@ -58,6 +60,15 @@ CREATE TABLE IF NOT EXISTS items (
     full_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_items_name ON items(name);
+
+CREATE TABLE IF NOT EXISTS watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    term TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(user_id, term)
+);
 CREATE INDEX IF NOT EXISTS idx_items_texture ON items(texture);
 CREATE INDEX IF NOT EXISTS idx_items_null ON items(is_null);
 CREATE INDEX IF NOT EXISTS idx_items_tier ON items(tier);
@@ -238,7 +249,7 @@ class Database:
             return {r["key"]: json.loads(r["value_json"]) for r in rows}
 
     def rows_after(self, table: str, after_id: int, limit: int = 100) -> list[dict[str, Any]]:
-        if table not in ("events", "sprite_diffs", "gamedata_diffs", "item_diffs"):
+        if table not in FEED_TABLES:
             raise ValueError(f"unknown table {table}")
         with self._lock:
             rows = self._conn.execute(
@@ -394,6 +405,52 @@ class Database:
                 """,
                 rows,
             )
+
+    def suggest_items(self, typed: str, limit: int) -> list[tuple[int, str]]:
+        """Real items whose name contains `typed` (names starting with it first) or whose id starts with it."""
+        escaped = typed.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, name FROM items WHERE is_null = 0 AND is_seed = 0 "
+                "AND (name LIKE :any ESCAPE '\\' OR (:typed GLOB '[0-9]*' AND CAST(id AS TEXT) LIKE :start ESCAPE '\\')) "
+                "ORDER BY CAST(id AS TEXT) = :typed DESC, name LIKE :start ESCAPE '\\' DESC, id DESC LIMIT :limit",
+                {"any": f"%{escaped}%", "start": f"{escaped}%", "typed": typed, "limit": limit},
+            ).fetchall()
+        return [(int(r["id"]), r["name"]) for r in rows]
+
+    def sheet_names(self) -> list[str]:
+        """Every sprite sheet known from items, CDN buckets and recorded changes, without the extension."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT texture AS name FROM items WHERE texture != '' UNION SELECT sheet_name FROM sprite_diffs "
+                "UNION SELECT asset_path FROM cdn_assets WHERE status_code = 200 AND asset_path LIKE '%.rttex'"
+            ).fetchall()
+        return sorted({Path(r["name"].replace("\\", "/")).stem for r in rows})
+
+    def add_watch(self, user_id: str, channel_id: str, term: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO watches(user_id, channel_id, term, created_at) VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(user_id, term) DO UPDATE SET channel_id = excluded.channel_id",
+                (user_id, channel_id, term, time.time()),
+            )
+
+    def remove_watch(self, user_id: str, term: str) -> bool:
+        with self._lock, self._conn:
+            return self._conn.execute("DELETE FROM watches WHERE user_id = ? AND term = ?", (user_id, term)).rowcount > 0
+
+    def list_watches(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM watches WHERE ? IS NULL OR user_id = ? ORDER BY created_at", (user_id, user_id)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def last_row_id(self, table: str) -> int:
+        if table not in FEED_TABLES:
+            raise ValueError(f"unknown table {table}")
+        with self._lock:
+            return int(self._conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table}").fetchone()[0])
 
     def query_items(
         self,
@@ -813,6 +870,20 @@ class Database:
                 "ios_version, live_cdn_bucket, wotd_name, wotd_url, created_at FROM telemetry_logs "
                 "ORDER BY created_at DESC LIMIT ?",
                 (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def telemetry_series(self, hours: float = 24, points: int = 288, now: float | None = None) -> list[dict[str, Any]]:
+        """Player counts over the last `hours`, newest first, averaged into at most `points` equal time slots."""
+        end = now or time.time()
+        slot_s = max(1.0, hours * 3600 / points)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT MAX(id) AS id, CAST(ROUND(AVG(online_users)) AS INTEGER) AS online_users, "
+                "MAX(maint_active) AS maint_active, MAX(created_at) AS created_at FROM telemetry_logs "
+                "WHERE created_at > ? AND created_at <= ? AND online_users > 0 "
+                "GROUP BY CAST((created_at - ?) / ? AS INTEGER) ORDER BY created_at DESC",
+                (end - hours * 3600, end, end - hours * 3600, slot_s),
             ).fetchall()
         return [dict(r) for r in rows]
 

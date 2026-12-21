@@ -21,17 +21,156 @@ export interface OverviewData {
     latest_snapshot: any;
   };
   prerelease: {
-    unreleased_sprites_count: number;
-    total_sprite_diffs: number;
+    leaks: LeakCounts;
     cdn_buckets_count: number;
     staging_buckets_count: number;
     gamedata_diffs_count: number;
-    recent_unreleased: SpriteDiffRecord[];
+    recent_unreleased: Leak[];
     buckets: CdnBucket[];
   };
   gamedata_counts: Record<string, number>;
+  health: TrackerHealth[];
   events: IntelEvent[];
   ws_clients: number;
+}
+
+export interface TrackerHealth {
+  key: string;
+  label: string;
+  status: 'ok' | 'quiet' | 'never' | 'off';
+  last_ok_at: number;
+  quiet_after_s: number;
+  hint: string;
+}
+
+export interface LeakCounts {
+  total: number;
+  unreleased: number;
+  particles: number;
+  released: number;
+  sightings: number;
+  by_kind: Record<string, number>;
+}
+
+export interface Leak extends Omit<SpriteDiffRecord, 'old_pixels'> {
+  kind: string;
+  status: 'UNRELEASED' | 'RELEASED';
+  status_label: string;
+  released_item: { id: number; name: string } | null;
+  has_icon: boolean;
+  icon_png: string;
+  buckets: string[];
+  sightings: number;
+  reserved_id: number | null;
+}
+
+export interface ProbableItem {
+  key: string;
+  name: string;
+  guess: string;
+  confidence: number;
+  confidence_label: 'high' | 'medium' | 'low';
+  evidence: {
+    sprite: boolean;
+    icon: boolean;
+    renderer: string;
+    reserved_id: number | null;
+    sound: string[];
+    text: Record<string, string>;
+    effects: number;
+    store_art: number;
+  };
+  cells: Leak[];
+  effect_cells: Leak[];
+  preview_png: string;
+  first_seen_at: number;
+}
+
+export interface ArchivedVersion {
+  id: number;
+  label: string;
+  item_count: number;
+  version: number;
+  created_at: number;
+}
+
+export interface ItemsDiffEntry {
+  id: number;
+  old_name?: string;
+  item: ItemFull;
+  changes?: Record<string, { old: unknown; new: unknown }>;
+}
+
+export type ItemsDiff = Record<'added' | 'un_nulled' | 'renamed' | 'modified' | 'removed', ItemsDiffEntry[]>;
+
+export interface Recap {
+  title: string;
+  summary: string;
+  items: {
+    id: number;
+    name: string;
+    old_name: string;
+    type: string;
+    price: string;
+    leaked_days_before: number | null;
+  }[];
+  leaks: Leak[];
+  gamedata: { file: string; summary: string }[];
+  packs: { title: string; price: string }[];
+  code: { title: string; summary: string }[];
+}
+
+export interface TradeUnlock {
+  item_id: number;
+  name: string;
+  is_immortal: boolean;
+  unlock_date: string;
+  unlock_iso: string;
+  days_left: number;
+}
+
+export interface Dossier {
+  key: string;
+  title: string;
+  score: number;
+  flags: string[];
+  ui_screens: string[];
+  cpp_models: string[];
+  localization_keys: string[];
+  rpcs: string[];
+  recent_diffs: string[];
+}
+
+export interface SpliceNode {
+  id: number;
+  name: string;
+  rarity: number;
+  children: SpliceNode[];
+}
+
+export interface SpliceTree {
+  is_spliceable: boolean;
+  tree: SpliceNode;
+  total_steps: number;
+  base_ingredients: { name: string; count: number }[];
+  used_in: { id: number; name: string }[];
+}
+
+export interface ItemDetailData {
+  item: ItemFull;
+  obtain: { methods: string[]; notes: string[]; price: string };
+  release_status: { label: string; projected: string };
+  lifecycle: { timeline: { date: string; stage: string; detail: string }[] };
+}
+
+export interface StorageReport {
+  database: number;
+  cdn_copies: number;
+  items_archive: number;
+  diff_images: number;
+  backups: number;
+  backup_files: { name: string; size: number; created_at: number }[];
+  last_run: { at: number; cdn_freed: number; images_freed: number; telemetry_rows_removed: number } | null;
 }
 
 export interface IntelEvent {

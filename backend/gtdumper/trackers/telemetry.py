@@ -270,6 +270,8 @@ def merge_telemetry_fallback(prev: dict[str, Any] | None, curr: dict[str, Any]) 
         p_st = (prev.get("stores") or {}).get(st_k) or {}
         if not c_st.get("ok") and p_st.get("ok"):
             merged["stores"][st_k] = p_st
+        elif not c_st.get("version") and p_st.get("version"):
+            merged["stores"][st_k] = {**c_st, "version": p_st["version"]}
 
     return merged
 
@@ -343,6 +345,34 @@ def diff_telemetry(prev: dict[str, Any] | None, curr: dict[str, Any]) -> list[di
             "title": f"New iOS Client Released: v{c_ios['version']}",
             "summary": (c_ios.get("release_notes") or f"Updated from v{p_ios['version']} to v{c_ios['version']}")[:240],
             "payload": {"old_version": p_ios["version"], "new_version": c_ios["version"]},
+        })
+
+    p_and = prev.get("stores", {}).get("android", {})
+    c_and = curr.get("stores", {}).get("android", {})
+    new_version = bool(p_and.get("version") and c_and.get("version") and p_and["version"] != c_and["version"])
+    new_date = bool(p_and.get("updated_on") and c_and.get("updated_on") and p_and["updated_on"] != c_and["updated_on"])
+    if new_version or new_date:
+        version = c_and.get("version", "")
+        alerts.append({
+            "severity": "CRITICAL",
+            "category": "STORE_RELEASE",
+            "title": f"New Android Client Released: v{version}" if new_version else "Android Client Updated on Google Play",
+            "summary": (
+                f"Updated from v{p_and['version']} to v{version}" if new_version else f"Google Play now shows v{version or '?'}"
+            ) + (f" ({c_and['updated_on']})" if c_and.get("updated_on") else ""),
+            "payload": {"old_version": p_and.get("version", ""), "new_version": version},
+        })
+
+    p_mac = prev.get("stores", {}).get("macos", {})
+    c_mac = curr.get("stores", {}).get("macos", {})
+    if p_mac.get("cdn_bucket") and c_mac.get("cdn_bucket") and p_mac["cdn_bucket"] != c_mac["cdn_bucket"]:
+        known_from_windows = c_mac["cdn_bucket"] in (p_win.get("cdn_bucket"), c_win.get("cdn_bucket"))
+        alerts.append({
+            "severity": "UPDATE" if known_from_windows else "CRITICAL",
+            "category": "CLIENT_UPDATE",
+            "title": f"New macOS Installer CDN Bucket: {c_mac['cdn_bucket']}",
+            "summary": f"Growtopia-mac.dmg switched from {p_mac['cdn_bucket']} -> {c_mac['cdn_bucket']} ({c_mac.get('last_modified', '')})",
+            "payload": {"old_bucket": p_mac["cdn_bucket"], "new_bucket": c_mac["cdn_bucket"], "size": c_mac.get("content_length", 0)},
         })
 
     # Check WotD flip

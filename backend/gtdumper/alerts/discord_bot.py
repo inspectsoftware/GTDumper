@@ -11,13 +11,13 @@ from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from urllib.parse import parse_qsl, urlencode
 
 import aiohttp
 from PIL import Image
 
+from ..db import FEED_TABLES
 from ..parsers.item_animator import (
-    _compose_layers_onto_tile,
-    _crop_rect,
     parse_item_renderer_full,
     render_renderer_gif,
     render_standard_item_gif,
@@ -31,12 +31,25 @@ from ..parsers.visual_studio import (
     render_showcase_card_png,
 )
 from ..parsers.watermark import watermark_png_bytes
+from ..trackers.versions import UnknownVersion, compare_versions, list_versions
+from .autocomplete import suggest
 from .intelligence_tools import (
     build_feature_dossiers,
     build_item_lifecycle,
     build_splice_tree,
     scan_trade_lock_calendar,
 )
+from .leaks import (
+    LEAK_CLASSES,
+    STORE_BANNER,
+    UNRELEASED,
+    collect_leaks,
+    filter_leaks,
+    first_sightings,
+    group_probable_items,
+    leak_kind,
+)
+from .previews import item_preview, recap_image, renderer_preview
 from .priority_sorter import (
     infer_how_to_obtain,
     infer_release_status,
@@ -45,6 +58,9 @@ from .priority_sorter import (
     sort_item_release_batch,
     strip_gt_colors,
 )
+
+from .recap import build_recap, recap_sections, recap_summary
+from .watches import WatchError, add_watch, match_rows, normalize_term
 
 if TYPE_CHECKING:
     from ..trackers.scheduler import IntelligenceHub
@@ -55,9 +71,7 @@ AKAMAI_BASE = "https://ubistatic-a.akamaihd.net/0098"
 LEAKS, SPRITES, CODE, INFO = "item-leaks", "sprites", "code-diffs", "items-info"
 GAMEDATA, STATUS = "gamedata", "servers-status"
 FALLBACK = {GAMEDATA: CODE, STATUS: INFO}
-STATUS_CATEGORIES = {"SERVER", "WOTD"}
-UNRELEASED = "UNRELEASED_PRE_RELEASE"
-STORE_BANNER = "STORE_BANNER_LEAK"
+STATUS_CATEGORIES = {"SERVER", "WOTD", "TRACKER_HEALTH"}
 SHADE = {"LEAK": 0xF0F0F0, "CRITICAL": 0xD0D0D0, "FEATURE": 0xB9B9B9, "UPDATE": 0x6F6F6F, "INFO": 0x3A3A3A}
 POSTED_FROM_OWN_TABLE = {"GAMEDATA", "SPRITE_UPDATE"}
 NOISE_TITLES = ("`meta` Token Rotated",)
@@ -80,10 +94,21 @@ COMMANDS: list[dict[str, Any]] = [
     {"name": "status", "description": "Servers, maintenance, players + 24h chart, client version, CDN bucket & WOTD"},
     {
         "name": "leaks",
-        "description": "Latest unreleased sprites & store banner leaks found on the CDN",
+        "description": "Leaked sprites: still unreleased, already released, particles, or grouped into probable items",
         "options": [
+            {
+                "type": STRING,
+                "name": "show",
+                "description": "Which leaks (default: still unreleased)",
+                "choices": [
+                    {"name": "Still unreleased", "value": "unreleased"},
+                    {"name": "Probable items", "value": "items"},
+                    {"name": "Already released", "value": "released"},
+                    {"name": "Particles", "value": "particles"},
+                ],
+            },
             {"type": STRING, "name": "sheet", "description": "Only this sheet, e.g. tiles_page18 or store_buttons44"},
-            {"type": INTEGER, "name": "count", "description": "How many (1-10)", "min_value": 1, "max_value": 10},
+            {"type": INTEGER, "name": "count", "description": "How many per page (1-10)", "min_value": 1, "max_value": 10},
         ],
     },
     {
@@ -179,6 +204,30 @@ COMMANDS: list[dict[str, Any]] = [
         "description": "Post an interactive notification role-picker panel in this channel",
         "default_member_permissions": MANAGE_GUILD,
     },
+    {
+        "name": "compare",
+        "description": "Compare any two archived items.dat versions",
+        "options": [
+            {"type": STRING, "name": "old", "description": "Older version (default: the one before the newest)"},
+            {"type": STRING, "name": "new", "description": "Newer version (default: the newest)"},
+        ],
+    },
+    {
+        "name": "recap",
+        "description": "Everything one game update brought: new items, leaks, data and code changes, prices",
+        "options": [{"type": STRING, "name": "version", "description": "items.dat version (default: the newest)"}],
+    },
+    {
+        "name": "watch",
+        "description": "Get pinged when an item, sheet or keyword shows up in anything new",
+        "options": [{"type": STRING, "name": "term", "description": "Item name or id, sheet name, or any word", "required": True}],
+    },
+    {
+        "name": "unwatch",
+        "description": "Stop watching something",
+        "options": [{"type": STRING, "name": "term", "description": "What to stop watching", "required": True}],
+    },
+    {"name": "watches", "description": "Show your watchlist"},
     {"name": "hunt", "description": "Run a CDN hunt now", "default_member_permissions": MANAGE_GUILD},
     {
         "name": "items-upload",
@@ -188,9 +237,25 @@ COMMANDS: list[dict[str, Any]] = [
     },
 ]
 
+AUTOCOMPLETED = {"sheet", "query", "items", "old", "new", "version", "term"}
+for _command in COMMANDS:
+    for _option in _command.get("options", []):
+        if _option["type"] == STRING and "choices" not in _option:
+            if _option["name"] in AUTOCOMPLETED or (_command["name"], _option["name"]) == ("sheet", "name"):
+                _option["autocomplete"] = True
+
+INTERACTION_COMMAND, INTERACTION_BUTTON, INTERACTION_AUTOCOMPLETE = 2, 3, 4
+EPHEMERAL = 64
+PRIVATE_COMMANDS = {"watch", "unwatch", "watches"}
+PAGED_COMMANDS = {"leaks", "compare", "unlocks", "dossiers"}
+PAGE_PREFIX = "gt_page:"
+MAX_CUSTOM_ID = 100
+LEAK_VIEWS = {"unreleased": ("UNRELEASED", "SPRITE"), "released": ("RELEASED", ""), "particles": ("UNRELEASED", "PARTICLE")}
+
 log = logging.getLogger("gtdumper.discord")
 
 Files = list[tuple[str, bytes, str]]
+CommandResult = tuple[dict[str, Any], Files | None]
 
 
 class DiscordError(Exception):
@@ -253,6 +318,79 @@ def sheet_rel_path(name: str) -> str:
 
 def matched_items(cell: dict[str, Any]) -> list[dict[str, Any]]:
     return cell.get("matched_items") or json.loads(cell.get("matched_items_json") or "[]")
+
+
+def page_of(entries: list[Any], page: int, size: int) -> tuple[list[Any], int, int]:
+    """`(entries on the page, page, page count)`, with an out-of-range page moved to the nearest one."""
+    pages = max(1, -(-len(entries) // size))
+    page = min(max(1, page), pages)
+    return entries[(page - 1) * size : page * size], page, pages
+
+
+def add_pager(payload: dict[str, Any], command: str, opts: dict[str, Any], page: int, pages: int) -> dict[str, Any]:
+    """Buttons that run the same command again on another page; everything they need is in their id."""
+    if pages < 2:
+        payload["components"] = []
+        return payload
+    kept = {k: v for k, v in opts.items() if v not in ("", None)}
+
+    def button(label: str, target: int, role: str) -> dict[str, Any]:
+        custom_id = f"{PAGE_PREFIX}{command}?{urlencode({**kept, 'page': target, 'b': role})}"
+        return {
+            "type": 2, "style": 2, "label": label, "custom_id": custom_id[:MAX_CUSTOM_ID],
+            "disabled": role == "here" or not 1 <= target <= pages or len(custom_id) > MAX_CUSTOM_ID,
+        }
+
+    row = [button("Previous", page - 1, "prev"), button(f"{page} / {pages}", page, "here"), button("Next", page + 1, "next")]
+    payload["components"] = [{"type": 1, "components": row}]
+    return payload
+
+
+def read_page_id(custom_id: str) -> tuple[str, dict[str, str]]:
+    command, _, query = custom_id.removeprefix(PAGE_PREFIX).partition("?")
+    return command, dict(parse_qsl(query))
+
+
+def interaction_user(it: dict[str, Any]) -> str:
+    user = (it.get("member") or {}).get("user") or it.get("user") or {}
+    return str(user.get("id") or "")
+
+
+def version_id(typed: str, default: int | None) -> int | None:
+    clean = typed.strip().lstrip("#")
+    if not clean:
+        return default
+    if not clean.isdigit():
+        raise UnknownVersion("Pick a version from the suggestions.")
+    return int(clean)
+
+
+def evidence_text(evidence: dict[str, Any]) -> str:
+    parts = [
+        "sprite" if evidence["sprite"] else "",
+        "icon" if evidence["icon"] else "",
+        f"renderer `{evidence['renderer']}`" if evidence["renderer"] else "",
+        f"reserved id #{evidence['reserved_id']}" if evidence["reserved_id"] else "",
+        f"{len(evidence['sound'])} sound(s)" if evidence["sound"] else "",
+        "text: " + ", ".join(str(v) for v in evidence["text"].values())[:200] if evidence["text"] else "",
+        f"{evidence['effects']} effect cell(s)" if evidence["effects"] else "",
+        "store art from the same days" if evidence["store_art"] else "",
+    ]
+    return "Found: " + ", ".join(p for p in parts if p)
+
+
+def compare_lines(diff: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for key in ("added", "un_nulled", "renamed", "removed", "modified"):
+        for entry in diff[key]:
+            item = entry["item"]
+            if item["is_seed"]:
+                continue
+            sign = ITEM_SIGN[entry["change_type"]]
+            before = f"{entry['old_name']} → " if entry.get("old_name") else ""
+            changed = f" · {', '.join(entry['changes'])}" if key == "modified" else ""
+            lines.append(f"`{sign}` #{entry['id']} {before}**{item['name']}**{changed}")
+    return lines
 
 
 class DiscordBot:
@@ -550,48 +688,6 @@ class DiscordBot:
         png = await self.crop_item_icon(item, scale=scale)
         return png, f"item_{item['id']}.png", "image/png", effects, 1 if png else 0
 
-    async def render_item_preview_pil(self, item: dict[str, Any]) -> Image.Image | None:
-        """Render a crisp single-frame PIL preview (prefers composed XML IDLE art over raw icon cell)."""
-        rfile = item.get("renderer_file") or ""
-        rpath = self.find_renderer_xml(rfile) if rfile else None
-        if rpath:
-            try:
-                rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
-                await self.ensure_renderer_sheets(rdata)
-                sprites = rdata.get("sprites") or {}
-                layers = [ly for ly in (rdata.get("render_layers") or []) if ly["sprite"] in sprites]
-                if layers:
-                    def _render_idle_pil() -> Image.Image:
-                        sh_cache: dict[str, Image.Image | None] = {}
-                        def grab(spn: str, fxy: tuple[int, int] | None = None) -> Image.Image | None:
-                            sp = sprites.get(spn)
-                            if not sp or not sp.get("file"):
-                                return None
-                            k = sp["file"].lower()
-                            if k not in sh_cache:
-                                sh_cache[k] = self._sync_load_sheet(sp["file"])
-                            sh = sh_cache[k]
-                            if sh is None:
-                                return None
-                            fx, fy = fxy if fxy is not None else sp["frame"]
-                            return _crop_rect(sh, fx, fy, sp["tw"], sp["th"])
-                        return _compose_layers_onto_tile(layers, sprites, grab, {}, set(), 0.0, "IDLE", 128, 128, 2)
-                    im = await asyncio.to_thread(_render_idle_pil)
-                    if im.getbbox():
-                        return im
-            except Exception:
-                pass
-        tex = item.get("texture") or ""
-        if not tex:
-            return None
-        img = await self.sheet_image(sheet_rel_path(tex))
-        if img is None:
-            return None
-        cs = guess_cell_size(tex, img.width, img.height)
-        return await asyncio.to_thread(
-            lambda: crop_sprite_cell(img, int(item.get("texture_x") or 0), int(item.get("texture_y") or 0), cell_size=cs, scale=1)
-        )
-
     async def drain(self, table: str, handle: Callable[[list[dict[str, Any]]], Awaitable[None]], batch: int = 100) -> None:
         key = f"discord_cursor_{table}"
         while rows := self.db.rows_after(table, int(self.db.get_setting(key, 0)), batch):
@@ -603,6 +699,7 @@ class DiscordBot:
             "sprites": self.feed_sprites,
             "gamedata": self.feed_gamedata,
             "items": lambda: self.drain("item_diffs", self.post_items, batch=500),
+            "watches": self.feed_watches,
         }
         for name, feed in feeds.items():
             try:
@@ -611,6 +708,33 @@ class DiscordBot:
                 log.warning("discord %s feed paused: %s", name, exc)
             except Exception:
                 log.exception("discord %s feed error", name)
+
+    async def feed_watches(self) -> None:
+        """One message per watching person and round, so a big update never floods anybody."""
+        watches = self.db.list_watches()
+        hits: dict[tuple[str, str], list[str]] = {}
+        cursors: dict[str, int] = {}
+        for table in FEED_TABLES:
+            key = f"discord_cursor_watch_{table}"
+            newest = self.db.last_row_id(table)
+            cursor = int(self.db.get_setting(key, newest))
+            cursors[key] = newest
+            while watches and cursor < newest and (rows := self.db.rows_after(table, cursor, 500)):
+                for watch, line in await asyncio.to_thread(match_rows, self.db, table, rows, watches):
+                    hits.setdefault((watch["user_id"], watch["channel_id"]), []).append(f"• {line}")
+                cursor = rows[-1]["id"]
+                cursors[key] = max(newest, cursor)
+        for key, cursor in cursors.items():
+            self.db.set_setting(key, cursor)
+        for (user_id, channel_id), lines in hits.items():
+            unique = list(dict.fromkeys(lines))
+            shown = chunk_lines(unique, 1700)[0]
+            more = f"\n… and {len(unique) - len(shown)} more" if len(unique) > len(shown) else ""
+            content = f"<@{user_id}> from your watchlist:\n" + "\n".join(shown) + more
+            try:
+                await self.post_to_id(channel_id, {"content": content}, allow_user_ping=user_id)
+            except DiscordError as exc:
+                log.warning("watch ping to channel %s failed: %s", channel_id, exc)
 
     async def feed_sprites(self) -> None:
         leaked: list[dict[str, Any]] = []
@@ -629,6 +753,9 @@ class DiscordBot:
     async def post_events(self, rows: list[dict[str, Any]]) -> None:
         for ev in rows:
             channel = event_channel(ev)
+            if ev["category"] == "TRACKER_HEALTH":
+                await self.post_health_alert(ev)
+                channel = None
             files: Files | None = None
             diff_text = ""
             if channel:
@@ -641,7 +768,7 @@ class DiscordBot:
                     await self.post(channel, {"content": (header + block)[:MAX_CONTENT]}, files)
                 else:
                     files = await self.event_files(ev)
-                    embed = self.event_embed(ev)
+                    embed = await asyncio.to_thread(self.event_embed, ev)
                     if files and files[0][2].startswith("image/"):
                         embed["image"] = {"url": f"attachment://{files[0][0]}"}
                     await self.post(channel, {"embeds": [embed]}, files)
@@ -670,6 +797,13 @@ class DiscordBot:
 
             self.db.set_setting("discord_cursor_events", ev["id"])
 
+    async def post_health_alert(self, ev: dict[str, Any]) -> None:
+        owner = self.config.discord_ping_user_id
+        payload: dict[str, Any] = {"embeds": [self.event_embed(ev)]}
+        if owner:
+            payload |= {"content": f"<@{owner}>", "allowed_mentions": {"parse": [], "users": [owner]}}
+        await self.post(STATUS, payload)
+
     async def event_files(self, ev: dict[str, Any]) -> Files | None:
         payload = json.loads(ev.get("payload_json") or "{}")
         cat = ev["category"]
@@ -688,6 +822,9 @@ class DiscordBot:
                     ctype = "audio/ogg" if apath.suffix.lower() == ".ogg" else "audio/wav"
                     out_files.append((apath.name, apath.read_bytes(), ctype))
             return out_files or None
+        if cat == "UPDATE_RECAP" and payload.get("image"):
+            image = self.config.renders_dir / payload["image"]
+            return [(f"showcase_{image.name}", image.read_bytes(), "image/png")] if image.is_file() else None
         if cat == "TRADE_UNLOCK":
             iid = int(payload.get("item_id") or 0)
             if iid:
@@ -700,6 +837,14 @@ class DiscordBot:
 
     def event_embed(self, ev: dict[str, Any]) -> dict[str, Any]:
         payload = json.loads(ev.get("payload_json") or "{}")
+        if ev["category"] == "UPDATE_RECAP":
+            try:
+                recap = build_recap(
+                    self.config, self.db, self.hub.local.gamedata_snapshot, payload["snapshot_id"], payload["previous_snapshot_id"]
+                )
+                return self.recap_embed(recap)
+            except UnknownVersion:
+                pass
         fields = [
             {"name": k.replace("_", " "), "value": f"`{str(v)[:200]}`", "inline": True}
             for k, v in list(payload.items())[:6]
@@ -717,6 +862,22 @@ class DiscordBot:
             "fields": fields,
         }
 
+    @staticmethod
+    def recap_embed(recap: dict[str, Any]) -> dict[str, Any]:
+        fields = []
+        for title, lines in recap_sections(recap):
+            shown = chunk_lines(lines, 900)[0]
+            more = f"\n… and {len(lines) - len(shown)} more" if len(lines) > len(shown) else ""
+            fields.append({"name": f"{title} ({len(lines)})", "value": "\n".join(shown) + more, "inline": False})
+        return {
+            "title": recap["title"][:256],
+            "description": recap_summary(recap),
+            "color": SHADE["LEAK"],
+            "timestamp": iso(recap["to"]),
+            "footer": {"text": "Growtopia Uncovered"},
+            "fields": fields,
+        }
+
     async def post_sprites(self, rows: list[dict[str, Any]], leaked: list[dict[str, Any]]) -> None:
         def group_key(r: dict[str, Any]) -> tuple[str, str, str]:
             return r["bucket_id"], r["sheet_name"], r["classification"]
@@ -724,11 +885,14 @@ class DiscordBot:
         leak_map: dict[str, Any] = self.db.get_setting("leak_msg_map", {}) or {}
         leak_map_dirty = False
 
-        for (bucket, sheet, cls), group in groupby(rows, key=group_key):
+        for (bucket, sheet, cls), group in groupby(first_sightings(self.db, rows), key=group_key):
             cells = list(group)
             for i in range(0, len(cells), 10):
                 chunk = cells[i : i + 10]
+                is_particle = leak_kind(sheet) == "PARTICLE"
                 label = "store banner" if cls == STORE_BANNER else ("unreleased" if cls == UNRELEASED else cls.lower().replace("_", " "))
+                if is_particle:
+                    label += " particle"
                 header = f"**{sheet}** · bucket `{bucket or 'local'}` · {len(chunk)} {label} cell(s)"
                 message = self.sprite_message(chunk, header)
                 if message:
@@ -743,8 +907,9 @@ class DiscordBot:
                             }
                             leak_map_dirty = True
                 self.db.set_setting("discord_cursor_sprite_diffs", chunk[-1]["id"])
-                if cls in (UNRELEASED, STORE_BANNER):
+                if cls in LEAK_CLASSES and not is_particle:
                     leaked.extend(chunk)
+        self.db.set_setting("discord_cursor_sprite_diffs", rows[-1]["id"])
 
         if leak_map_dirty:
             if len(leak_map) > 2000:
@@ -804,6 +969,8 @@ class DiscordBot:
                 owner = "Store IAP Pack / Buy Banner Artwork"
             else:
                 owner = ", ".join(f"#{it['id']} {it['name']}" for it in matched_items(c)[:3]) or "not in items.dat"
+            if c.get("status") == "RELEASED":
+                owner = c["status_label"]
             embeds.append({
                 "title": f"{c['sheet_name']} ({c['tx']},{c['ty']})",
                 "description": f"{owner}\n{c['changed_pixels']} px changed",
@@ -847,21 +1014,19 @@ class DiscordBot:
                 lines.append(f"• **[{s['priority']}]** `{fname}` ({r['category']}) — {r['summary'][:140]}")
                 # If new XML renderer, try rendering its full animated GIF + effects (fallback to static sprite)!
                 if len(pfiles) < 4 and r.get("change_type") == "ADDED" and "Renderers" in r["asset_path"]:
-                    rpath = self.find_renderer_xml(fname)
+                    rpath = self.find_renderer_xml(r["asset_path"])
                     rendered_gif = False
                     if rpath:
                         try:
-                            rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
-                            await self.ensure_renderer_sheets(rdata)
-                            eff = summarize_item_effects(None, rdata)
-                            gif_res = await asyncio.to_thread(
-                                render_renderer_gif, rdata, self._sync_load_sheet, 4, Path(fname).stem
-                            )
-                            if gif_res:
-                                att = f"rend_{r['id']}.gif"
-                                pfiles.append((att, gif_res[0], "image/gif"))
+                            preview = await renderer_preview(self.hub, rpath)
+                            if preview:
+                                blob, mime, frames = preview
+                                att = f"rend_{r['id']}.{mime.split('/')[1]}"
+                                pfiles.append((att, blob, mime))
+                                eff = summarize_item_effects(None, await asyncio.to_thread(parse_item_renderer_full, rpath))
+                                moving = f" ({frames}f animated)" if frames > 1 else ""
                                 embeds.append({
-                                    "title": f"New {r['category']}: {Path(fname).stem} ({gif_res[1]}f animated)",
+                                    "title": f"New {r['category']}: {Path(fname).stem}{moving}",
                                     "description": (
                                         f"**Status:** `LEAK ONLY (Pre-Release)` · **Projected:** TBA\n"
                                         f"{eff['summary'][:500]}"
@@ -870,8 +1035,8 @@ class DiscordBot:
                                     "image": {"url": f"attachment://{att}"},
                                 })
                                 rendered_gif = True
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            log.warning("renderer preview failed for %s: %s", fname, exc)
                     if not rendered_gif:
                         sem = json.loads(r.get("semantic_json") or "{}")
                         sprites = sem.get("sprites") or []
@@ -1083,6 +1248,12 @@ class DiscordBot:
                     return target
         return None
 
+    @staticmethod
+    def client_versions(stores: dict[str, Any]) -> str:
+        labels = (("iOS", "ios"), ("Android", "android"))
+        known = [f"{label} v{stores[key]['version']}" for label, key in labels if (stores.get(key) or {}).get("version")]
+        return " · ".join(known) or "—"
+
     async def _build_status_payload(self, live_board: bool = False) -> tuple[dict[str, Any], Files | None]:
         tel = self.db.get_latest_telemetry() or {}
         sd = tel.get("server_data") or {}
@@ -1108,7 +1279,7 @@ class DiscordBot:
             "color": SHADE["CRITICAL"] if maint else SHADE["UPDATE"],
             "fields": [
                 {"name": "players online", "value": f"**{online:,}**" if online > 0 else "syncing…", "inline": True},
-                {"name": "client", "value": f"v{stores.get('ios', {}).get('version', '—')}", "inline": True},
+                {"name": "client", "value": self.client_versions(stores), "inline": True},
                 {"name": "live bucket", "value": f"`{live_b}`", "inline": True},
                 {"name": "gateway", "value": gw, "inline": True},
                 {"name": "betas", "value": ", ".join(b["label"] for b in gt.get("betas", [])) or "—", "inline": True},
@@ -1124,9 +1295,9 @@ class DiscordBot:
             embed["thumbnail"] = {"url": detail["wotd_url"]}
 
         files: Files | None = None
-        hist = [h for h in self.db.list_telemetry_history(limit=150) if int(h.get("online_users") or 0) > 0]
+        hist = self.db.telemetry_series(hours=24)
         if hist:
-            chart_png = await asyncio.to_thread(render_player_chart_png, hist, tel)
+            chart_png = await asyncio.to_thread(render_player_chart_png, hist)
             embed["image"] = {"url": "attachment://chart_players.png"}
             files = [("chart_players.png", chart_png, "image/png")]
         elif detail.get("wotd_url"):
@@ -1197,7 +1368,7 @@ class DiscordBot:
     async def _build_item_showcase_png(self, items: list[dict[str, Any]], title: str) -> bytes | None:
         cards: list[dict[str, Any]] = []
         for it in items[:12]:
-            im = await self.render_item_preview_pil(it)
+            im = await item_preview(self.hub, it)
             badge = "IMMORTAL" if str(it.get("tier") or "") == "6" else ("RENDERER" if it.get("renderer_file") else "ITEM")
             cards.append({
                 "label": it["name"],
@@ -1242,31 +1413,86 @@ class DiscordBot:
 
     async def on_interaction(self, it: dict[str, Any]) -> None:
         itype = it.get("type")
-        if itype == 3:
-            await self.on_component_interaction(it)
+        if itype == INTERACTION_BUTTON:
+            if str((it.get("data") or {}).get("custom_id") or "").startswith(PAGE_PREFIX):
+                await self.on_page_button(it)
+            else:
+                await self.on_component_interaction(it)
             return
-        if itype != 2:
+        if itype == INTERACTION_AUTOCOMPLETE:
+            await self.on_autocomplete(it)
             return
-        try:
-            await self.api("POST", f"/interactions/{it['id']}/{it['token']}/callback", {"type": 5})
-        except DiscordError:
-            log.exception("could not acknowledge /%s", it["data"]["name"])
+        if itype != INTERACTION_COMMAND:
             return
         data = it["data"]
-        opts = {o["name"]: o["value"] for o in data.get("options", [])}
+        private = data["name"] in PRIVATE_COMMANDS
         try:
-            payload, files = await self.run_command(data["name"], opts, data.get("resolved", {}))
+            ack = {"type": 5, "data": {"flags": EPHEMERAL}} if private else {"type": 5}
+            await self.api("POST", f"/interactions/{it['id']}/{it['token']}/callback", ack)
+        except DiscordError:
+            log.exception("could not acknowledge /%s", data["name"])
+            return
+        opts = {o["name"]: o["value"] for o in data.get("options", [])}
+        await self.answer(it, data["name"], opts, data.get("resolved", {}))
+
+    async def on_page_button(self, it: dict[str, Any]) -> None:
+        name, opts = read_page_id(it["data"]["custom_id"])
+        if name not in PAGED_COMMANDS:
+            return
+        await self.api("POST", f"/interactions/{it['id']}/{it['token']}/callback", {"type": 6})
+        await self.answer(it, name, opts, {})
+
+    async def answer(self, it: dict[str, Any], name: str, opts: dict[str, Any], resolved: dict[str, Any]) -> None:
+        caller = {"user_id": interaction_user(it), "channel_id": str(it.get("channel_id") or "")}
+        try:
+            payload, files = await self.run_command(name, opts, resolved, caller)
+        except (WatchError, UnknownVersion) as exc:
+            payload, files = {"content": str(exc)}, None
         except Exception as exc:
-            log.exception("/%s failed", data["name"])
+            log.exception("/%s failed", name)
             payload, files = {"content": f"! {exc}"[:MAX_CONTENT]}, None
         payload.setdefault("allowed_mentions", {"parse": []})
+        payload["attachments"] = [{"id": i, "filename": f[0]} for i, f in enumerate(files or [])]
         await self.api("PATCH", f"/webhooks/{self.app_id}/{it['token']}/messages/@original", payload, files)
 
-    async def run_command(self, name: str, opts: dict[str, Any], resolved: dict[str, Any]) -> tuple[dict[str, Any], Files | None]:
+    async def on_autocomplete(self, it: dict[str, Any]) -> None:
+        data = it["data"]
+        focused = next((o for o in data.get("options", []) if o.get("focused")), None)
+        choices: list[dict[str, str]] = []
+        if focused:
+            try:
+                choices = await asyncio.to_thread(
+                    suggest, self.config, self.db, self.hub.local.gamedata_snapshot,
+                    data["name"], focused["name"], str(focused.get("value") or ""), interaction_user(it),
+                )
+            except Exception:
+                log.exception("autocomplete for /%s failed", data["name"])
+        try:
+            await self.api("POST", f"/interactions/{it['id']}/{it['token']}/callback", {"type": 8, "data": {"choices": choices}})
+        except DiscordError as exc:
+            log.debug("autocomplete answer for /%s was too late: %s", data["name"], exc)
+
+    async def run_command(
+        self, name: str, opts: dict[str, Any], resolved: dict[str, Any], caller: dict[str, str] | None = None
+    ) -> CommandResult:
+        user_id, channel_id = (caller or {}).get("user_id", ""), (caller or {}).get("channel_id", "")
+        page = int(opts.get("page", 1))
+        if name == "compare":
+            return await self.cmd_compare(str(opts.get("old", "")), str(opts.get("new", "")), page)
+        if name == "recap":
+            return await self.cmd_recap(str(opts.get("version", "")))
+        if name == "watch":
+            return self.cmd_watch(str(opts["term"]), user_id, channel_id)
+        if name == "unwatch":
+            return self.cmd_unwatch(str(opts["term"]), user_id)
+        if name == "watches":
+            return self.cmd_watches(user_id)
         if name == "status":
             return await self.cmd_status()
         if name == "leaks":
-            return self.cmd_leaks(opts.get("sheet"), int(opts.get("count", 10)))
+            return await self.cmd_leaks(
+                str(opts.get("sheet") or ""), str(opts.get("show") or "unreleased"), page, int(opts.get("count", 6))
+            )
         if name == "sprite":
             return await self.cmd_sprite(opts["sheet"], int(opts["x"]), int(opts["y"]), int(opts.get("scale", 6)))
         if name == "sheet":
@@ -1286,7 +1512,7 @@ class DiscordBot:
         if name == "wear":
             return await self.cmd_wear(str(opts["items"]))
         if name == "unlocks":
-            return await self.cmd_unlocks(int(opts.get("days", 180)))
+            return await self.cmd_unlocks(int(opts.get("days", 180)), page)
         if name == "recipe":
             return await self.cmd_recipe(str(opts["query"]))
         if name == "sound":
@@ -1294,7 +1520,7 @@ class DiscordBot:
         if name == "showcase":
             return await self.cmd_showcase(str(opts.get("mode", "items")))
         if name == "dossiers":
-            return await self.cmd_dossiers(), None
+            return await self.cmd_dossiers(page), None
         if name == "lifecycle":
             return await self.cmd_lifecycle(str(opts["query"]))
         if name == "roles":
@@ -1309,13 +1535,84 @@ class DiscordBot:
     async def cmd_status(self) -> tuple[dict[str, Any], Files | None]:
         return await self._build_status_payload(live_board=False)
 
-    def cmd_leaks(self, sheet: str | None, count: int) -> tuple[dict[str, Any], Files | None]:
-        sh_filter = sheet_file_name(sheet) if sheet else None
-        cells = self.db.list_sprite_diffs(classification=UNRELEASED, sheet_name=sh_filter, limit=count)
-        store_cells = self.db.list_sprite_diffs(classification=STORE_BANNER, sheet_name=sh_filter, limit=count)
-        merged = sorted(cells + store_cells, key=lambda c: float(c.get("created_at") or 0), reverse=True)[:count]
-        message = self.sprite_message(merged, f"{len(merged)} latest unreleased / store banner leak(s)" + (f" on {sheet}" if sheet else ""))
-        return message if message else ({"content": "no unreleased sprites or store banner leaks found yet"}, None)
+    async def cmd_leaks(self, sheet: str, show: str, page: int, count: int) -> CommandResult:
+        gamedata = self.hub.local.gamedata_snapshot
+        if show == "items":
+            return await self._leaked_items_page(page)
+        leaks = await asyncio.to_thread(collect_leaks, self.db, gamedata)
+        status, kind = LEAK_VIEWS.get(show, LEAK_VIEWS["unreleased"])
+        found = filter_leaks(leaks, status=status, kind=kind, sheet=sheet_file_name(sheet) if sheet else "")
+        shown, page, pages = page_of(found, page, count)
+        label = {"released": "released leak(s)", "particles": "leaked particle(s)"}.get(show, "unreleased sprite(s)")
+        message = self.sprite_message(shown, f"**{len(found)} {label}**" + (f" on {sheet}" if sheet else ""))
+        if not message:
+            return {"content": f"no {label} found" + (f" on {sheet}" if sheet else "")}, None
+        payload, files = message
+        return add_pager(payload, "leaks", {"sheet": sheet, "show": show, "count": count}, page, pages), files
+
+    async def _leaked_items_page(self, page: int) -> CommandResult:
+        groups = await asyncio.to_thread(group_probable_items, self.db, self.hub.local.gamedata_snapshot)
+        shown, page, pages = page_of(groups, page, 5)
+        if not shown:
+            return {"content": "no probable items yet"}, None
+        embeds: list[dict[str, Any]] = []
+        files: Files = []
+        for index, group in enumerate(shown):
+            embed: dict[str, Any] = {
+                "title": f"{group['name']} · {group['confidence']}% ({group['confidence_label']})"[:256],
+                "description": f"{group['guess']}\n{evidence_text(group['evidence'])}"[:1500],
+                "color": SHADE["LEAK"],
+            }
+            preview = self.config.renders_dir / group["preview_png"] if group["preview_png"] else None
+            if preview and preview.is_file():
+                name = f"group_{index}.png"
+                files.append((name, preview.read_bytes(), "image/png"))
+                embed["thumbnail"] = {"url": f"attachment://{name}"}
+            embeds.append(embed)
+        payload = {"content": f"**{len(groups)} probable unreleased item(s)**, best supported first", "embeds": embeds}
+        return add_pager(payload, "leaks", {"show": "items"}, page, pages), files or None
+
+    async def cmd_compare(self, old: str, new: str, page: int) -> CommandResult:
+        versions = list_versions(self.config, self.db)
+        if len(versions) < 2:
+            return {"content": "Only one items.dat version is archived so far; there is nothing to compare."}, None
+        old_id, new_id = version_id(old, versions[1]["id"]), version_id(new, versions[0]["id"])
+        diff = await asyncio.to_thread(compare_versions, self.config, self.db, old_id, new_id)
+        lines = compare_lines(diff)
+        chunks = chunk_lines(lines, 3500) or [["no differences"]]
+        shown, page, pages = page_of(chunks, page, 1)
+        counts = diff["summary"]
+        embed = {
+            "title": f"{diff['old_meta']['label']} → {diff['new_meta']['label']}"[:256],
+            "description": "\n".join(shown[0]),
+            "color": SHADE["UPDATE"],
+            "footer": {"text": f"{counts['added']} added · {counts['removed']} removed · {counts['modified']} changed, seeds included"},
+        }
+        return add_pager({"embeds": [embed]}, "compare", {"old": old_id, "new": new_id}, page, pages), None
+
+    async def cmd_recap(self, version: str) -> CommandResult:
+        try:
+            recap = await asyncio.to_thread(
+                build_recap, self.config, self.db, self.hub.local.gamedata_snapshot, version_id(version, None)
+            )
+        except UnknownVersion:
+            return {"content": "A recap needs two archived items.dat versions; pick a newer one."}, None
+        embed = self.recap_embed(recap)
+        embed["image"] = {"url": "attachment://showcase_recap.png"}
+        return {"embeds": [embed]}, [("showcase_recap.png", await recap_image(self.hub, recap), "image/png")]
+
+    def cmd_watch(self, term: str, user_id: str, channel_id: str) -> CommandResult:
+        clean = add_watch(self.db, user_id, channel_id, term)
+        return {"content": f"Watching `{clean}`. I will ping only you, in this channel, when something new matches."}, None
+
+    def cmd_unwatch(self, term: str, user_id: str) -> CommandResult:
+        clean = normalize_term(term)
+        removed = self.db.remove_watch(user_id, clean)
+        return {"content": f"Stopped watching `{clean}`." if removed else f"You are not watching `{clean}`."}, None
+
+    def cmd_watches(self, user_id: str) -> CommandResult:
+        terms = [f"• `{w['term']}`" for w in self.db.list_watches(user_id)]
+        return {"content": "\n".join(["**Your watchlist**", *terms]) if terms else "Your watchlist is empty. Add to it with /watch."}, None
 
     async def cmd_sprite(self, sheet: str, x: int, y: int, scale: int) -> tuple[dict[str, Any], Files | None]:
         rel = sheet_rel_path(sheet)
@@ -1416,7 +1713,8 @@ class DiscordBot:
             return await self.build_priority_item_release_payload(
                 ranked, f"Latest Priority Released Items ({len(ranked)})", include_ping=False
             )
-        cells = self.db.list_sprite_diffs(classification=UNRELEASED, limit=6)
+        leaks = await asyncio.to_thread(collect_leaks, self.db, self.hub.local.gamedata_snapshot)
+        cells = filter_leaks(leaks, status="UNRELEASED", kind="SPRITE")[:6]
         if cells:
             msg = self.sprite_message(cells, f"Latest {len(cells)} Priority Unreleased Pre-Release Sprite(s)")
             if msg:
@@ -1494,21 +1792,20 @@ class DiscordBot:
         rpath = self.find_renderer_xml(q)
         if rpath:
             rdata = await asyncio.to_thread(parse_item_renderer_full, rpath)
-            await self.ensure_renderer_sheets(rdata)
             eff = summarize_item_effects(None, rdata)
-            gif_res = await asyncio.to_thread(render_renderer_gif, rdata, self._sync_load_sheet, 5, rpath.stem)
+            preview = await renderer_preview(self.hub, rpath, scale=5)
             embed = {
-                "title": f"Renderer Leak: {rpath.stem}" + (f" ({gif_res[1]}f GIF)" if gif_res else ""),
+                "title": f"Renderer Leak: {rpath.stem}" + (f" ({preview[2]}f GIF)" if preview and preview[2] > 1 else ""),
                 "description": "**Status:** `LEAK ONLY (Pre-Release)` · **Projected:** TBA (XML renderer)\n\n" + eff["summary"][:1000],
                 "color": SHADE["LEAK"],
             }
-            if gif_res:
-                att = f"{rpath.stem}.gif"
+            if preview:
+                att = f"{rpath.stem}.{preview[1].split('/')[1]}"
                 embed["image"] = {"url": f"attachment://{att}"}
-                return {"embeds": [embed]}, [(att, gif_res[0], "image/gif")]
+                return {"embeds": [embed]}, [(att, preview[0], preview[1])]
             return {"embeds": [embed]}, None
 
-        return {"content": f"no item or ItemRenderer XML matches `{q}`"}, None
+        return {"content": f"no item or renderer XML matches `{q}`"}, None
 
     async def cmd_showitem(self, query: str) -> tuple[dict[str, Any], Files | None]:
         """Render the all-in-one animated visual dossier sheet GIF for ANY item in Growtopia."""
@@ -1632,12 +1929,13 @@ class DiscordBot:
         }
         return {"embeds": [embed]}, [("wear_tryon.gif", gif_bytes, "image/gif")]
 
-    async def cmd_unlocks(self, days: int = 180) -> tuple[dict[str, Any], Files | None]:
+    async def cmd_unlocks(self, days: int = 180, page: int = 1) -> tuple[dict[str, Any], Files | None]:
         cal = await asyncio.to_thread(scan_trade_lock_calendar, self.db, None, days, 7)
         if not cal:
             return {"content": f"No trade-locked items unlocking within the next {days} days."}, None
         lines: list[str] = []
-        for c in cal[:25]:
+        shown, page, pages = page_of(cal, page, 25)
+        for c in shown:
             badge = "IMMORTAL" if c["is_immortal"] else "IAP"
             dl = c["days_left"]
             when = "**TODAY!**" if dl == 0 else (f"**in {dl}d**" if dl > 0 else f"unlocked {-dl}d ago")
@@ -1648,7 +1946,7 @@ class DiscordBot:
             "color": SHADE["FEATURE"],
             "footer": {"text": "Auto-alerts fire at 7d, 24h & NOW TRADEABLE · Growtopia Uncovered"},
         }
-        return {"embeds": [embed]}, None
+        return add_pager({"embeds": [embed]}, "unlocks", {"days": days}, page, pages), None
 
     async def cmd_recipe(self, query: str) -> tuple[dict[str, Any], Files | None]:
         q = query.strip()
@@ -1737,14 +2035,15 @@ class DiscordBot:
 
     async def cmd_showcase(self, mode: str = "items") -> tuple[dict[str, Any], Files | None]:
         m = mode.lower().strip()
+        leaks = await asyncio.to_thread(collect_leaks, self.db, self.hub.local.gamedata_snapshot) if m in ("store", "leaks") else []
         if m == "store":
-            cells = self.db.list_sprite_diffs(classification=STORE_BANNER, limit=12)
+            cells = filter_leaks(leaks, classification=STORE_BANNER)[:12]
             if not cells:
                 return {"content": "No store banner leaks recorded yet."}, None
             png = await self._build_leak_showcase_png(cells, "GROWTOPIA STORE BANNER LEAKS")
             fname = "showcase_store.png"
         elif m == "leaks":
-            cells = self.db.list_sprite_diffs(classification=UNRELEASED, limit=12)
+            cells = filter_leaks(leaks, status="UNRELEASED", kind="SPRITE", classification=UNRELEASED)[:12]
             if not cells:
                 return {"content": "No unreleased pre-release sprites recorded yet."}, None
             png = await self._build_leak_showcase_png(cells, "UNRELEASED PRE-RELEASE SPRITE LEAKS")
@@ -1771,12 +2070,13 @@ class DiscordBot:
         embed = {"title": f"Growtopia Uncovered Showcase ({m})", "color": SHADE["LEAK"], "image": {"url": f"attachment://{fname}"}}
         return {"embeds": [embed]}, [(fname, png, "image/png")]
 
-    async def cmd_dossiers(self) -> dict[str, Any]:
-        dossiers = await asyncio.to_thread(build_feature_dossiers, self.db, self.hub.local.gamedata_snapshot, 8)
+    async def cmd_dossiers(self, page: int = 1) -> dict[str, Any]:
+        dossiers = await asyncio.to_thread(build_feature_dossiers, self.db, self.hub.local.gamedata_snapshot, 30)
         if not dossiers:
             return {"content": "No correlated feature dossiers indexed yet (waiting for client GameData baseline)."}
         fields: list[dict[str, Any]] = []
-        for d in dossiers[:8]:
+        shown, page, pages = page_of(dossiers, page, 8)
+        for d in shown:
             parts: list[str] = []
             if d["flags"]:
                 parts.append(f"**Flags:** `{'`, `'.join(d['flags'][:3])}`")
@@ -1795,7 +2095,7 @@ class DiscordBot:
             "color": SHADE["FEATURE"],
             "fields": fields,
         }
-        return {"embeds": [embed]}
+        return add_pager({"embeds": [embed]}, "dossiers", {}, page, pages)
 
     async def cmd_lifecycle(self, query: str) -> tuple[dict[str, Any], Files | None]:
         q = query.strip()

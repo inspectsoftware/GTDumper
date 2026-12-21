@@ -25,11 +25,13 @@ import hashlib
 import logging
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import aiohttp
 
+from ..alerts.leaks import LEAK_CLASSES, first_sightings, leak_kind
 from ..config import Config
 from ..db import Database
 from ..parsers.binary_diff import analyze_binary_file, diff_binaries
@@ -48,6 +50,14 @@ log = logging.getLogger("gtdumper.extractor")
 KEEP_BASELINES = 2
 MAX_GAMEDATA_DIFFS_PER_BUILD = 60
 MAX_SPRITE_SHEETS_TO_DIFF = 40
+
+
+@dataclass(frozen=True)
+class ContentOrigin:
+    source: str
+    where: str
+    bucket_id: str
+
 
 _unextractable_installers: set[tuple[str, int, str]] = set()
 
@@ -208,6 +218,186 @@ def format_binary_diff_text(bdiff: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def diff_content_trees(
+    config: Config,
+    db: Database,
+    old_dir: Path,
+    new_dir: Path,
+    origin: ContentOrigin,
+    items_bundle: ItemsDatBundle | None = None,
+) -> dict[str, Any]:
+    """Record every GameData, sprite sheet and sound change between two game folders."""
+    alerts: list[dict[str, Any]] = []
+    where = origin.where
+
+    # 1. Full GameData + interface tree diff
+    gd_recorded = 0
+    new_rml_models: list[str] = []
+    for sub in ("GameData", "interface"):
+        od, nd = old_dir / sub, new_dir / sub
+        if not (od.is_dir() and nd.is_dir()):
+            continue
+        tree_diff = diff_gamedata_dirs(od, nd)
+
+        for entry in tree_diff["added"]:
+            if gd_recorded >= MAX_GAMEDATA_DIFFS_PER_BUILD:
+                break
+            rel = f"{sub}/{entry['path']}"
+            cat = entry["path"].split("/")[0] if "/" in entry["path"] else sub
+            summary = f"New {cat} file added in {where} ({entry['size']:,} bytes)"
+            udiff = ""
+            if entry["path"].endswith(".rml"):
+                parsed = entry.get("parsed") or {}
+                models = parsed.get("data_models") or []
+                events = parsed.get("event_handlers") or []
+                new_rml_models.extend(models)
+                summary = f"New RmlUi screen `{entry['path']}` — models: {', '.join(models) or 'none'} | events: {len(events)}"
+                udiff = "\n".join(
+                    [f"+ model: {m}" for m in models]
+                    + [f"+ event: {e}" for e in events[:20]]
+                    + [f"+ loc: {k}" for k in (parsed.get("localization_keys") or [])[:15]]
+                )
+            elif entry["path"].endswith(".xml") and "Renderers" in entry["path"]:
+                parsed = entry.get("parsed") or {}
+                sprites = parsed.get("sprites") or []
+                actions = parsed.get("actions") or []
+                summary = f"New {cat} XML `{Path(rel).stem}` ({len(sprites)} sprites, actions: {', '.join(actions) or 'none'})"
+                udiff = "\n".join(f"+ sprite {s['name']}: {s['file']} [{s['frame']}]" for s in sprites[:15])
+            if db.record_gamedata_diff(origin.source, cat, rel, "ADDED", summary, entry.get("parsed") or {}, udiff) is not None:
+                gd_recorded += 1
+
+        for entry in tree_diff["modified"]:
+            if gd_recorded >= MAX_GAMEDATA_DIFFS_PER_BUILD:
+                break
+            rel = f"{sub}/{entry['path']}"
+            cat = entry["path"].split("/")[0] if "/" in entry["path"] else sub
+            delta = entry["new_size"] - entry["old_size"]
+            summary = f"Modified in {where} ({delta:+d} bytes)"
+            if entry.get("localization_diff"):
+                ld = entry["localization_diff"]
+                summary = f"Localization updated: +{len(ld['added'])} new keys, {len(ld['changed'])} modified, -{len(ld['removed'])} removed"
+            elif entry.get("chat_filter_diff"):
+                cf = entry["chat_filter_diff"]
+                cat = "ChatFilter"
+                summary = f"Chat filter updated: +{cf['added_count']} added, -{cf['removed_count']} removed words"
+            elif entry.get("semantic_diff"):
+                summary = f"{len(entry['semantic_diff'])} config key(s) changed in {Path(rel).name}"
+            if (
+                db.record_gamedata_diff(
+                    origin.source,
+                    cat,
+                    rel,
+                    "MODIFIED",
+                    summary,
+                    entry.get("chat_filter_diff") or entry.get("localization_diff") or {"yaml_changes": entry.get("semantic_diff") or []},
+                    entry.get("unified_diff") or "",
+                )
+                is not None
+            ):
+                gd_recorded += 1
+
+    if new_rml_models:
+        uniq_models = sorted(set(new_rml_models))
+        alerts.append({
+            "severity": "FEATURE",
+            "category": "BINARY",
+            "title": f"New RmlUi C++ Feature Models Detected ({where})",
+            "summary": f"Discovered {len(uniq_models)} new UI C++ data-model(s): {', '.join(uniq_models[:10])}",
+            "payload": {"bucket_id": origin.bucket_id, "models": ", ".join(uniq_models[:15])},
+        })
+
+    # 2. Full Sprite Sheet Diff across `game/`, `game/pets/`, and Store Banners (`interface/large/`)!
+    sheet_roots = [
+        ("game", "*.rttex", "cache/game"),
+        ("game/pets", "*.rttex", "cache/game/pets"),
+        ("interface/large/store_buttons", "*.rttex", "cache/interface/large/store_buttons"),
+        ("interface/large", "*buybanner*.rttex", "cache/interface/large"),
+    ]
+    new_sprites: list[dict[str, Any]] = []
+    sheets_diffed = 0
+    for sub_dir, pattern, cache_prefix in sheet_roots:
+        od_s = old_dir / sub_dir
+        nd_s = new_dir / sub_dir
+        if not (od_s.is_dir() and nd_s.is_dir()):
+            continue
+        for np_ in sorted(nd_s.glob(pattern)):
+            if sheets_diffed >= MAX_SPRITE_SHEETS_TO_DIFF:
+                break
+            op_ = od_s / np_.name
+            if not op_.exists():
+                alerts.append({
+                    "severity": "LEAK",
+                    "category": "PRE_RELEASE_SHEET",
+                    "title": f"New Sheet in {where}: {np_.name}",
+                    "summary": f"{where.capitalize()} added brand-new sheet `{sub_dir}/{np_.name}` ({np_.stat().st_size:,} bytes)!",
+                    "payload": {"bucket_id": origin.bucket_id, "asset_path": f"{cache_prefix}/{np_.name}", "content_length": np_.stat().st_size},
+                })
+                continue
+            if op_.stat().st_size == np_.stat().st_size and sha256_file(op_) == sha256_file(np_):
+                continue
+            try:
+                rep = diff_rttex_sheets(
+                    sheet_name=np_.name,
+                    old_bytes=op_.read_bytes(),
+                    new_bytes=np_.read_bytes(),
+                    renders_dir=config.renders_dir,
+                    items_bundle=items_bundle,
+                    save_images=True,
+                )
+                if rep["total_changes"] > 0:
+                    inserted = db.record_sprite_diffs(origin.bucket_id, rep)
+                    new_sprites.extend(inserted)
+                sheets_diffed += 1
+            except Exception as exc:
+                log.warning("sprite diff failed for %s: %s", np_.name, exc)
+
+    # 3. Audio / SFX Leak Diff (`audio/*.wav`, `audio/*.ogg`)
+    old_audio = old_dir / "audio"
+    new_audio = new_dir / "audio"
+    added_audio: list[dict[str, Any]] = []
+    if old_audio.is_dir() and new_audio.is_dir():
+        old_names = {p.name.lower() for p in old_audio.rglob("*") if p.is_file()}
+        for ap in sorted(new_audio.rglob("*")):
+            if ap.is_file() and ap.suffix.lower() in (".wav", ".ogg", ".mp3") and ap.name.lower() not in old_names:
+                added_audio.append({
+                    "name": ap.name,
+                    "rel_path": f"audio/{ap.relative_to(new_audio).as_posix()}",
+                    "size": ap.stat().st_size,
+                })
+        if added_audio:
+            names_preview = ", ".join(a["name"] for a in added_audio[:8])
+            alerts.append({
+                "severity": "LEAK",
+                "category": "AUDIO_LEAK",
+                "title": f"{len(added_audio)} New Sound Effect(s) in {where}",
+                "summary": f"Added audio files: {names_preview}" + (f" (+{len(added_audio) - 8} more)" if len(added_audio) > 8 else ""),
+                "payload": {"bucket_id": origin.bucket_id, "files": added_audio[:15]},
+            })
+
+    unreleased = [
+        s for s in first_sightings(db, new_sprites)
+        if s["classification"] in LEAK_CLASSES and leak_kind(s["sheet_name"]) != "PARTICLE"
+    ]
+    if unreleased:
+        sheets_str = ", ".join(sorted({s["sheet_name"] for s in unreleased}))
+        banner_cnt = sum(1 for s in unreleased if s["classification"] == "STORE_BANNER_LEAK")
+        label = "Store Banner / Unreleased Sprite(s)" if banner_cnt else "Unreleased Sprite(s)"
+        alerts.append({
+            "severity": "LEAK",
+            "category": "PRE_RELEASE_ITEM",
+            "title": f"{len(unreleased)} {label} in {where}!",
+            "summary": f"Comparing {origin.source} uncovered {len(unreleased)} new leak(s) across {sheets_str}.",
+            "payload": {"bucket_id": origin.bucket_id, "count": len(unreleased), "sheets": sheets_str, "store_banners": banner_cnt},
+        })
+
+    return {
+        "gamedata_diffs_recorded": gd_recorded,
+        "sprite_diffs_recorded": len(new_sprites),
+        "unreleased_sprites": len(unreleased),
+        "alerts": alerts,
+    }
+
+
 def diff_extracted_baselines(
     config: Config,
     db: Database,
@@ -221,9 +411,7 @@ def diff_extracted_baselines(
 ) -> dict[str, Any]:
     """Run full-tree GameData diff, RmlUi C++ model diff, sprite sheet diff & binary code diff."""
     alerts: list[dict[str, Any]] = []
-    source_tag = f"build:{old_bucket}->{new_bucket}"
 
-    # 1. Binary / Code diff
     binary_diff_summary: dict[str, Any] = {}
     if old_binary_report and new_binary_report and old_binary_report.get("sha256") != new_binary_report.get("sha256"):
         bdiff = diff_binaries(old_binary_report, new_binary_report)
@@ -250,170 +438,15 @@ def diff_extracted_baselines(
             },
         })
 
-    # 2. Full GameData + interface tree diff
-    gd_recorded = 0
-    new_rml_models: list[str] = []
-    for sub in ("GameData", "interface"):
-        od, nd = old_dir / sub, new_dir / sub
-        if not (od.is_dir() and nd.is_dir()):
-            continue
-        tree_diff = diff_gamedata_dirs(od, nd)
-
-        for entry in tree_diff["added"]:
-            if gd_recorded >= MAX_GAMEDATA_DIFFS_PER_BUILD:
-                break
-            rel = f"{sub}/{entry['path']}"
-            cat = entry["path"].split("/")[0] if "/" in entry["path"] else sub
-            summary = f"New {cat} file added in build {new_bucket} ({entry['size']:,} bytes)"
-            udiff = ""
-            if entry["path"].endswith(".rml"):
-                parsed = entry.get("parsed") or {}
-                models = parsed.get("data_models") or []
-                events = parsed.get("event_handlers") or []
-                new_rml_models.extend(models)
-                summary = f"New RmlUi screen `{entry['path']}` — models: {', '.join(models) or 'none'} | events: {len(events)}"
-                udiff = "\n".join(
-                    [f"+ model: {m}" for m in models]
-                    + [f"+ event: {e}" for e in events[:20]]
-                    + [f"+ loc: {k}" for k in (parsed.get("localization_keys") or [])[:15]]
-                )
-            elif entry["path"].endswith(".xml") and "Renderers" in entry["path"]:
-                parsed = entry.get("parsed") or {}
-                sprites = parsed.get("sprites") or []
-                actions = parsed.get("actions") or []
-                summary = f"New {cat} XML `{Path(rel).stem}` ({len(sprites)} sprites, actions: {', '.join(actions) or 'none'})"
-                udiff = "\n".join(f"+ sprite {s['name']}: {s['file']} [{s['frame']}]" for s in sprites[:15])
-            if db.record_gamedata_diff(source_tag, cat, rel, "ADDED", summary, entry.get("parsed") or {}, udiff) is not None:
-                gd_recorded += 1
-
-        for entry in tree_diff["modified"]:
-            if gd_recorded >= MAX_GAMEDATA_DIFFS_PER_BUILD:
-                break
-            rel = f"{sub}/{entry['path']}"
-            cat = entry["path"].split("/")[0] if "/" in entry["path"] else sub
-            delta = entry["new_size"] - entry["old_size"]
-            summary = f"Modified in build {new_bucket} ({delta:+d} bytes)"
-            if entry.get("localization_diff"):
-                ld = entry["localization_diff"]
-                summary = f"Localization updated: +{len(ld['added'])} new keys, {len(ld['changed'])} modified, -{len(ld['removed'])} removed"
-            elif entry.get("chat_filter_diff"):
-                cf = entry["chat_filter_diff"]
-                cat = "ChatFilter"
-                summary = f"Chat filter updated: +{cf['added_count']} added, -{cf['removed_count']} removed words"
-            elif entry.get("semantic_diff"):
-                summary = f"{len(entry['semantic_diff'])} config key(s) changed in {Path(rel).name}"
-            if (
-                db.record_gamedata_diff(
-                    source_tag,
-                    cat,
-                    rel,
-                    "MODIFIED",
-                    summary,
-                    entry.get("chat_filter_diff") or entry.get("localization_diff") or {"yaml_changes": entry.get("semantic_diff") or []},
-                    entry.get("unified_diff") or "",
-                )
-                is not None
-            ):
-                gd_recorded += 1
-
-    if new_rml_models:
-        uniq_models = sorted(set(new_rml_models))
-        alerts.append({
-            "severity": "FEATURE",
-            "category": "BINARY",
-            "title": f"New RmlUi C++ Feature Models Detected ({new_bucket})",
-            "summary": f"Discovered {len(uniq_models)} new UI C++ data-model(s): {', '.join(uniq_models[:10])}",
-            "payload": {"bucket_id": new_bucket, "models": ", ".join(uniq_models[:15])},
-        })
-
-    # 3. Full Sprite Sheet Diff across `game/`, `game/pets/`, and Store Banners (`interface/large/`)!
-    sheet_roots = [
-        ("game", "*.rttex", "cache/game"),
-        ("game/pets", "*.rttex", "cache/game/pets"),
-        ("interface/large/store_buttons", "*.rttex", "cache/interface/large/store_buttons"),
-        ("interface/large", "*buybanner*.rttex", "cache/interface/large"),
-    ]
-    new_sprites: list[dict[str, Any]] = []
-    sheets_diffed = 0
-    for sub_dir, pattern, cache_prefix in sheet_roots:
-        od_s = old_dir / sub_dir
-        nd_s = new_dir / sub_dir
-        if not (od_s.is_dir() and nd_s.is_dir()):
-            continue
-        for np_ in sorted(nd_s.glob(pattern)):
-            if sheets_diffed >= MAX_SPRITE_SHEETS_TO_DIFF:
-                break
-            op_ = od_s / np_.name
-            if not op_.exists():
-                alerts.append({
-                    "severity": "LEAK",
-                    "category": "PRE_RELEASE_SHEET",
-                    "title": f"New Sheet in Client Build {new_bucket}: {np_.name}",
-                    "summary": f"Extracted build {new_bucket} added brand-new sheet `{sub_dir}/{np_.name}` ({np_.stat().st_size:,} bytes)!",
-                    "payload": {"bucket_id": new_bucket, "asset_path": f"{cache_prefix}/{np_.name}", "content_length": np_.stat().st_size},
-                })
-                continue
-            if op_.stat().st_size == np_.stat().st_size and sha256_file(op_) == sha256_file(np_):
-                continue
-            try:
-                rep = diff_rttex_sheets(
-                    sheet_name=np_.name,
-                    old_bytes=op_.read_bytes(),
-                    new_bytes=np_.read_bytes(),
-                    renders_dir=config.renders_dir,
-                    items_bundle=items_bundle,
-                    save_images=True,
-                )
-                if rep["total_changes"] > 0:
-                    inserted = db.record_sprite_diffs(new_bucket, rep)
-                    new_sprites.extend(inserted)
-                sheets_diffed += 1
-            except Exception as exc:
-                log.warning("sprite diff failed for %s: %s", np_.name, exc)
-
-    # 4. Audio / SFX Leak Diff (`audio/*.wav`, `audio/*.ogg`)
-    old_audio = old_dir / "audio"
-    new_audio = new_dir / "audio"
-    added_audio: list[dict[str, Any]] = []
-    if old_audio.is_dir() and new_audio.is_dir():
-        old_names = {p.name.lower() for p in old_audio.rglob("*") if p.is_file()}
-        for ap in sorted(new_audio.rglob("*")):
-            if ap.is_file() and ap.suffix.lower() in (".wav", ".ogg", ".mp3") and ap.name.lower() not in old_names:
-                added_audio.append({
-                    "name": ap.name,
-                    "rel_path": f"audio/{ap.relative_to(new_audio).as_posix()}",
-                    "size": ap.stat().st_size,
-                })
-        if added_audio:
-            names_preview = ", ".join(a["name"] for a in added_audio[:8])
-            alerts.append({
-                "severity": "LEAK",
-                "category": "AUDIO_LEAK",
-                "title": f"{len(added_audio)} New Sound Effect(s) Leaked in Build {new_bucket}",
-                "summary": f"Added audio files: {names_preview}" + (f" (+{len(added_audio) - 8} more)" if len(added_audio) > 8 else ""),
-                "payload": {"bucket_id": new_bucket, "files": added_audio[:15]},
-            })
-
-    unreleased = [s for s in new_sprites if s["classification"] in ("UNRELEASED_PRE_RELEASE", "STORE_BANNER_LEAK")]
-    if unreleased:
-        sheets_str = ", ".join(sorted({s["sheet_name"] for s in unreleased}))
-        banner_cnt = sum(1 for s in unreleased if s["classification"] == "STORE_BANNER_LEAK")
-        label = "Store Banner / Unreleased Sprite(s)" if banner_cnt else "Unreleased Sprite(s)"
-        alerts.append({
-            "severity": "LEAK",
-            "category": "PRE_RELEASE_ITEM",
-            "title": f"{len(unreleased)} {label} in Client Build {new_bucket}!",
-            "summary": f"Full client diff ({old_bucket} -> {new_bucket}) uncovered {len(unreleased)} new leak(s) across {sheets_str}.",
-            "payload": {"bucket_id": new_bucket, "count": len(unreleased), "sheets": sheets_str, "store_banners": banner_cnt},
-        })
-
-    return {
-        "gamedata_diffs_recorded": gd_recorded,
-        "sprite_diffs_recorded": len(new_sprites),
-        "unreleased_sprites": len(unreleased),
-        "binary_diff_summary": binary_diff_summary,
-        "alerts": alerts,
-    }
+    content = diff_content_trees(
+        config,
+        db,
+        old_dir,
+        new_dir,
+        ContentOrigin(f"build:{old_bucket}->{new_bucket}", f"client build {new_bucket}", new_bucket),
+        items_bundle,
+    )
+    return {**content, "binary_diff_summary": binary_diff_summary, "alerts": alerts + content["alerts"]}
 
 
 def _prune_old_baselines(config: Config, keep: int = KEEP_BASELINES) -> None:
