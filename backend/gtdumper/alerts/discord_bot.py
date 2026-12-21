@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -290,7 +291,7 @@ class DiscordBot:
                     except Exception as exc:
                         log.warning("watermark failed for %s: %s", name, exc)
                 wm_files.append((name, blob, ctype))
-        for _ in range(8):
+        for attempt in range(8):
             kwargs: dict[str, Any] = {}
             if wm_files:
                 form = aiohttp.FormData()
@@ -305,6 +306,9 @@ class DiscordBot:
                     body = await resp.json(content_type=None)
                     await asyncio.sleep(float(body.get("retry_after", 1)) + 0.25)
                     continue
+                if resp.status >= 500 and attempt < 3:
+                    await asyncio.sleep(2**attempt)
+                    continue
                 if resp.status >= 400:
                     raise DiscordError(resp.status, (await resp.text())[:300])
                 return None if resp.status == 204 else await resp.json(content_type=None)
@@ -312,12 +316,12 @@ class DiscordBot:
 
     async def setup(self) -> None:
         me = await self.api("GET", "/users/@me")
-        self.app_id = me["id"]
         category_id = self.config.discord_category_id
         category = await self.api("GET", f"/channels/{category_id}")
         self.guild_id = category["guild_id"]
         channels = await self.api("GET", f"/guilds/{self.guild_id}/channels")
         self.channels = {c["name"]: c["id"] for c in channels if c.get("parent_id") == category_id and c["type"] in (0, 5)}
+        self.app_id = me["id"]
         missing = [n for n in (LEAKS, SPRITES, CODE, INFO, GAMEDATA, STATUS) if n not in self.channels]
         if missing:
             log.warning("discord category %s has no channel named %s; posting those to %s", category_id, missing, INFO)
@@ -410,6 +414,8 @@ class DiscordBot:
             if exc.status in (400, 413):
                 log.warning("discord rejected a message to %s, skipping it: %s", channel_id, exc)
                 return None
+            if exc.status == 404:
+                self.app_id = ""
             raise
 
     async def post(self, channel: str, payload: dict[str, Any], files: Files | None = None) -> dict[str, Any] | None:
@@ -450,14 +456,18 @@ class DiscordBot:
         if not cid:
             return None
         rid = self.optin_role_id(role_key) if role_key else ""
-        return await self.post_to_id(
-            cid,
-            payload,
-            files,
-            allow_user_ping=self.config.discord_ping_user_id,
-            allow_everyone=True,
-            allow_roles=[rid] if rid else None,
-        )
+        try:
+            return await self.post_to_id(
+                cid,
+                payload,
+                files,
+                allow_user_ping=self.config.discord_ping_user_id,
+                allow_everyone=True,
+                allow_roles=[rid] if rid else None,
+            )
+        except (DiscordError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            log.warning("priority ping to %s failed: %s", cid, exc)
+            return None
 
     async def crop_item_icon(self, item: dict[str, Any], scale: int = 4) -> bytes | None:
         tex = item.get("texture") or ""
@@ -588,10 +598,33 @@ class DiscordBot:
             await handle(rows)
 
     async def flush(self) -> None:
-        await self.drain("events", self.post_events)
-        await self.drain("sprite_diffs", self.post_sprites, batch=200)
-        await self.drain("gamedata_diffs", self.post_gamedata, batch=20)
-        await self.drain("item_diffs", self.post_items, batch=500)
+        feeds: dict[str, Callable[[], Awaitable[None]]] = {
+            "events": lambda: self.drain("events", self.post_events),
+            "sprites": self.feed_sprites,
+            "gamedata": self.feed_gamedata,
+            "items": lambda: self.drain("item_diffs", self.post_items, batch=500),
+        }
+        for name, feed in feeds.items():
+            try:
+                await feed()
+            except DiscordError as exc:
+                log.warning("discord %s feed paused: %s", name, exc)
+            except Exception:
+                log.exception("discord %s feed error", name)
+
+    async def feed_sprites(self) -> None:
+        leaked: list[dict[str, Any]] = []
+        try:
+            await self.drain("sprite_diffs", partial(self.post_sprites, leaked=leaked), batch=200)
+        finally:
+            await self.ping_sprites(leaked)
+
+    async def feed_gamedata(self) -> None:
+        priority_hits: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        try:
+            await self.drain("gamedata_diffs", partial(self.post_gamedata, priority_hits=priority_hits), batch=20)
+        finally:
+            await self.ping_gamedata(priority_hits)
 
     async def post_events(self, rows: list[dict[str, Any]]) -> None:
         for ev in rows:
@@ -684,21 +717,15 @@ class DiscordBot:
             "fields": fields,
         }
 
-    async def post_sprites(self, rows: list[dict[str, Any]]) -> None:
+    async def post_sprites(self, rows: list[dict[str, Any]], leaked: list[dict[str, Any]]) -> None:
         def group_key(r: dict[str, Any]) -> tuple[str, str, str]:
             return r["bucket_id"], r["sheet_name"], r["classification"]
 
-        unreleased_batch: list[dict[str, Any]] = []
-        banner_batch: list[dict[str, Any]] = []
         leak_map: dict[str, Any] = self.db.get_setting("leak_msg_map", {}) or {}
         leak_map_dirty = False
 
         for (bucket, sheet, cls), group in groupby(rows, key=group_key):
             cells = list(group)
-            if cls == UNRELEASED:
-                unreleased_batch.extend(cells)
-            elif cls == STORE_BANNER:
-                banner_batch.extend(cells)
             for i in range(0, len(cells), 10):
                 chunk = cells[i : i + 10]
                 label = "store banner" if cls == STORE_BANNER else ("unreleased" if cls == UNRELEASED else cls.lower().replace("_", " "))
@@ -716,11 +743,17 @@ class DiscordBot:
                             }
                             leak_map_dirty = True
                 self.db.set_setting("discord_cursor_sprite_diffs", chunk[-1]["id"])
+                if cls in (UNRELEASED, STORE_BANNER):
+                    leaked.extend(chunk)
 
         if leak_map_dirty:
             if len(leak_map) > 2000:
                 leak_map = dict(list(leak_map.items())[-1500:])
             self.db.set_setting("leak_msg_map", leak_map)
+
+    async def ping_sprites(self, leaked: list[dict[str, Any]]) -> None:
+        unreleased_batch = [c for c in leaked if c["classification"] == UNRELEASED]
+        banner_batch = [c for c in leaked if c["classification"] == STORE_BANNER]
 
         # Send ONE consolidated P0 priority ping for Unreleased Pre-Release Sprites (+ branded showcase PNG!)
         if unreleased_batch and self.priority_channel_id():
@@ -737,7 +770,7 @@ class DiscordBot:
                 if len(unreleased_batch) >= 2:
                     sc_bytes = await self._build_leak_showcase_png(unreleased_batch[:12], "UNRELEASED PRE-RELEASE SPRITES")
                     if sc_bytes:
-                        files = [("showcase_leaks.png", sc_bytes, "image/png")] + files[:5]
+                        files = [("showcase_leaks.png", sc_bytes, "image/png")] + files
                         payload["embeds"].insert(0, {
                             "title": f"Leak Showcase Sheet ({len(unreleased_batch)} cells)",
                             "color": SHADE["LEAK"],
@@ -782,8 +815,9 @@ class DiscordBot:
             return None
         return {"content": header, "embeds": embeds}, files
 
-    async def post_gamedata(self, rows: list[dict[str, Any]]) -> None:
-        priority_hits: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    async def post_gamedata(
+        self, rows: list[dict[str, Any]], priority_hits: list[tuple[dict[str, Any], dict[str, Any]]]
+    ) -> None:
         for r in rows:
             name = Path(r["asset_path"]).name
             header = f"**{name}** · `{r['source']}` · {r['category'].lower()} · {r['change_type'].lower()}\n{r['summary'][:300]}\n"
@@ -801,6 +835,7 @@ class DiscordBot:
                 priority_hits.append((r, scored))
             self.db.set_setting("discord_cursor_gamedata_diffs", r["id"])
 
+    async def ping_gamedata(self, priority_hits: list[tuple[dict[str, Any], dict[str, Any]]]) -> None:
         # Send ONE consolidated priority ping for important GameData/Renderer/IAP/Feature leaks
         if priority_hits and self.priority_channel_id():
             top_prio = "P0" if any(s["priority"] == "P0" for _, s in priority_hits) else "P1"
@@ -955,12 +990,19 @@ class DiscordBot:
     async def post_items(self, rows: list[dict[str, Any]]) -> None:
         for _, group in groupby(rows, key=lambda r: r["new_snapshot_id"]):
             changes = list(group)
+            messages: list[tuple[str, str]] = []
             for channel, wanted in ((LEAKS, True), (INFO, False)):
                 lines = [self.item_line(r) for r in changes if (r["change_type"] in LEAK_ITEM_CHANGES) == wanted]
                 header = "**items.dat changes**\n" if wanted else "**items.dat modified items**\n"
                 for chunk in chunk_lines(lines, MAX_CONTENT - len(header) - 20):
                     block, _ = code_block("diff", "\n".join(chunk), MAX_CONTENT - len(header))
-                    await self.post(channel, {"content": header + block})
+                    messages.append((channel, header + block))
+
+            progress = self.db.get_setting("discord_item_progress", {}) or {}
+            sent = progress.get("sent", 0) if progress.get("first_id") == changes[0]["id"] else 0
+            for index, (channel, content) in enumerate(messages[sent:], sent + 1):
+                await self.post(channel, {"content": content})
+                self.db.set_setting("discord_item_progress", {"first_id": changes[0]["id"], "sent": index})
 
             # Priority Sorter: send ONE high-signal release digest with how-to-get + sprites!
             ranked = sort_item_release_batch(changes, self.db, self.hub.local.gamedata_snapshot)

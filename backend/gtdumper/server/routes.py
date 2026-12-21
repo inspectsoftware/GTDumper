@@ -34,6 +34,8 @@ from ..trackers.scheduler import IntelligenceHub
 # Lightweight LRU-style sheet cache (sheet_path + mtime -> decoded PIL Image)
 _SHEET_CACHE: dict[tuple[str, float], Image.Image] = {}
 
+MASKED_SECRET = "***"
+
 
 def _load_decoded_sheet(path: Path) -> Image.Image:
     mtime = path.stat().st_mtime
@@ -45,6 +47,10 @@ def _load_decoded_sheet(path: Path) -> Image.Image:
     img, _ = decode_rttex_file(path)
     _SHEET_CACHE[key] = img
     return img
+
+
+def _query_limit(request: web.Request, default: int, maximum: int) -> int:
+    return min(max(int(request.query.get("limit", default)), 1), maximum)
 
 
 def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
@@ -131,7 +137,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
 
     # ---------------- Events & WebSocket ----------------
     async def api_events(request: web.Request) -> web.Response:
-        limit = min(int(request.query.get("limit", "100")), 500)
+        limit = _query_limit(request, 100, 500)
         severity = request.query.get("severity") or None
         category = request.query.get("category") or None
         return web.json_response({"events": db.list_events(limit=limit, severity=severity, category=category)})
@@ -215,7 +221,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         filter_mode = request.query.get("filter", "all")
         texture = request.query.get("texture", "").strip()
         hide_seeds = request.query.get("hide_seeds", "0") in ("1", "true", "yes")
-        limit = min(int(request.query.get("limit", "60")), 200)
+        limit = _query_limit(request, 60, 200)
         offset = max(int(request.query.get("offset", "0")), 0)
         res = db.query_items(
             q=q, filter_mode=filter_mode, texture=texture, limit=limit, offset=offset, hide_seeds=hide_seeds
@@ -355,7 +361,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         return web.json_response({"unlocks": cal, "count": len(cal)})
 
     async def api_dossiers(request: web.Request) -> web.Response:
-        limit = min(max(int(request.query.get("limit", "12")), 1), 30)
+        limit = _query_limit(request, 12, 30)
         dos = await asyncio.to_thread(build_feature_dossiers, db, hub.local.gamedata_snapshot, limit)
         return web.json_response({"dossiers": dos, "count": len(dos)})
 
@@ -386,7 +392,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
 
     async def api_item_diffs(request: web.Request) -> web.Response:
-        limit = min(int(request.query.get("limit", "150")), 500)
+        limit = _query_limit(request, 150, 500)
         return web.json_response({
             "diffs": db.list_item_diffs(limit=limit),
             "snapshots": db.list_snapshots(kind="items_dat", limit=20),
@@ -525,6 +531,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
 
     # ---------------- Diff Studio (Upload & Compare Anything!) ----------------
     async def api_diff_items_upload(request: web.Request) -> web.Response:
+        _require_admin(request)
         reader = await request.multipart()
         files: dict[str, bytes] = {}
         while True:
@@ -541,6 +548,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         return web.json_response(diff)
 
     async def api_diff_rttex_upload(request: web.Request) -> web.Response:
+        _require_admin(request)
         reader = await request.multipart()
         files: dict[str, bytes] = {}
         sheet_name = "uploaded_sheet.rttex"
@@ -570,6 +578,7 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         return web.json_response(diff)
 
     async def api_diff_binary_upload(request: web.Request) -> web.Response:
+        _require_admin(request)
         reader = await request.multipart()
         files: dict[str, tuple[str, bytes]] = {}
         while True:
@@ -596,40 +605,41 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         return web.json_response(diff)
 
     # ---------------- Settings, Webhooks & Changelog Export ----------------
+    editable_defaults: dict[str, Any] = {
+        "watch_local_enabled": True,
+        "watch_telemetry_enabled": True,
+        "watch_cdn_enabled": True,
+        "local_watch_interval_s": cfg.local_watch_interval_s,
+        "telemetry_interval_s": cfg.telemetry_interval_s,
+        "cdn_hunt_interval_s": cfg.cdn_hunt_interval_s,
+        "discord_webhook_url": "",
+        "generic_webhook_url": "",
+        "webhook_severities": ["LEAK", "CRITICAL", "FEATURE", "UPDATE"],
+        "custom_cdn_buckets": [],
+    }
+
     async def api_get_settings(request: web.Request) -> web.Response:
         saved = db.get_all_settings()
-        defaults = {
-            "watch_local_enabled": True,
-            "watch_telemetry_enabled": True,
-            "watch_cdn_enabled": True,
-            "local_watch_interval_s": cfg.local_watch_interval_s,
-            "telemetry_interval_s": cfg.telemetry_interval_s,
-            "cdn_hunt_interval_s": cfg.cdn_hunt_interval_s,
-            "discord_webhook_url": "",
-            "generic_webhook_url": "",
-            "webhook_severities": ["LEAK", "CRITICAL", "FEATURE", "UPDATE"],
-            "custom_cdn_buckets": [],
-        }
-        defaults.update(saved)
-        # Never expose webhook secrets or internal Discord message maps to unauthenticated public web visitors
+        settings = {k: saved.get(k, default) for k, default in editable_defaults.items()}
         if cfg.ingest_key:
-            defaults["discord_webhook_url"] = "***" if defaults.get("discord_webhook_url") else ""
-            defaults["generic_webhook_url"] = "***" if defaults.get("generic_webhook_url") else ""
-            for priv_k in ("leak_msg_map", "live_status_msg", "trade_unlock_notified", "optin_roles"):
-                defaults.pop(priv_k, None)
-        return web.json_response({"settings": defaults, "scan_status": hub.scan_status, "read_only": bool(cfg.ingest_key)})
+            for secret in ("discord_webhook_url", "generic_webhook_url"):
+                settings[secret] = MASKED_SECRET if settings[secret] else ""
+        return web.json_response({"settings": settings, "scan_status": hub.scan_status, "read_only": bool(cfg.ingest_key)})
 
     async def api_set_settings(request: web.Request) -> web.Response:
         _require_admin(request)
         body = await request.json()
         for k, v in body.items():
-            db.set_setting(k, v)
+            if k in editable_defaults and v != MASKED_SECRET:
+                db.set_setting(k, v)
         return await api_get_settings(request)
 
     async def api_test_webhook(request: web.Request) -> web.Response:
         _require_admin(request)
         body = await request.json()
-        url = body.get("discord_webhook_url") or db.get_setting("discord_webhook_url", "")
+        url = body.get("discord_webhook_url")
+        if not url or url == MASKED_SECRET:
+            url = db.get_setting("discord_webhook_url", "")
         test_evt = {
             "severity": "LEAK",
             "category": "TEST",

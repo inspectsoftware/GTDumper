@@ -50,7 +50,7 @@ async def _run_init(cfg: Config, days_back: int, days_forward: int) -> None:
         win = tel.get("stores", {}).get("windows", {})
         ios = tel.get("stores", {}).get("ios", {})
         det = tel.get("detail", {})
-        print(f"      Server: {gt1.get('server')}:{gt1.get('port')} | Online: {det.get('online_user'):,} | WotD: {det.get('wotd_name')}")
+        print(f"      Server: {gt1.get('server')}:{gt1.get('port')} | Online: {det.get('online_user') or 0:,} | WotD: {det.get('wotd_name')}")
         print(f"      iOS: v{ios.get('version')} | Live CDN Bucket: {win.get('cdn_bucket')} ({win.get('last_modified')})")
 
         print(f"[3/3] Hunting pre-release Akamai CDN buckets & running 32x32 sprite diffs...")

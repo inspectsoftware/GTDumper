@@ -166,13 +166,30 @@ export async function apiGet<T = any>(path: string): Promise<T> {
   return res.json();
 }
 
+const ADMIN_KEY_STORAGE = 'gtdumper_admin_key';
+
 export async function apiPost<T = any>(path: string, body?: any): Promise<T> {
   const isForm = body instanceof FormData;
-  const res = await fetch(path, {
-    method: 'POST',
-    headers: isForm ? undefined : { 'Content-Type': 'application/json' },
-    body: isForm ? body : body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  const send = () => {
+    const key = sessionStorage.getItem(ADMIN_KEY_STORAGE);
+    return fetch(path, {
+      method: 'POST',
+      headers: {
+        ...(isForm ? {} : { 'Content-Type': 'application/json' }),
+        ...(key ? { Authorization: `Bearer ${key}` } : {}),
+      },
+      body: isForm ? body : body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  };
+  let res = await send();
+  if (res.status === 403) {
+    sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+    const key = window.prompt('This action needs the admin key (INGEST_KEY):')?.trim();
+    if (key) {
+      sessionStorage.setItem(ADMIN_KEY_STORAGE, key);
+      res = await send();
+    }
+  }
   if (!res.ok) {
     throw new Error(`POST ${path} failed (${res.status}): ${await res.text()}`);
   }

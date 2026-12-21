@@ -49,6 +49,8 @@ KEEP_BASELINES = 2
 MAX_GAMEDATA_DIFFS_PER_BUILD = 60
 MAX_SPRITE_SHEETS_TO_DIFF = 40
 
+_unextractable_installers: set[tuple[str, int, str]] = set()
+
 
 def find_7z_binary() -> str | None:
     for name in ("7z", "7zz", "7za"):
@@ -480,21 +482,17 @@ async def sync_bucket_client_baseline(
         if not chosen_name:
             return {"ok": False, "skipped": True, "reason": "no installer on bucket", "alerts": []}
 
-        # Skip if already extracted for this exact (bucket_id, size, last_modified)
-        prev_snaps = db.list_snapshots(kind="client_extract", limit=10)
-        for s in prev_snaps:
-            m = s.get("meta") or {}
-            if m.get("bucket_id") == bucket_id and m.get("installer_size") == chosen_size and m.get("last_modified") == chosen_lm:
-                if s.get("file_path") and Path(s["file_path"]).is_dir():
-                    return {"ok": True, "skipped": True, "reason": "already extracted", "alerts": []}
+        installer_key = (chosen_name, chosen_size, chosen_lm)
+        if installer_key in _unextractable_installers:
+            return {"ok": False, "skipped": True, "reason": "installer could not be extracted earlier", "alerts": []}
 
-        # Also skip if another bucket already had the EXACT same installer size & Last-Modified
-        # (e.g., 0171220260 and 0171220264 sometimes share identical base DMG/EXE binaries)
+        prev_snaps = db.list_snapshots(kind="client_extract", limit=10)
+        has_baseline = latest_extracted_baseline(config) is not None
         for s in prev_snaps:
             m = s.get("meta") or {}
-            if m.get("installer_size") == chosen_size and m.get("last_modified") == chosen_lm and chosen_lm:
-                if s.get("file_path") and Path(s["file_path"]).is_dir():
-                    return {"ok": True, "skipped": True, "reason": f"identical installer to {m.get('bucket_id')}", "alerts": []}
+            same_installer = m.get("installer_size") == chosen_size and m.get("last_modified") == chosen_lm
+            if same_installer and has_baseline and (chosen_lm or m.get("bucket_id") == bucket_id):
+                return {"ok": True, "skipped": True, "reason": f"already extracted from {m.get('bucket_id')}", "alerts": []}
 
         # Download & unpack (with fallback to Windows NSIS if DMG extraction fails)
         baselines_root = config.data_dir / "client_baselines"
@@ -506,6 +504,8 @@ async def sync_bucket_client_baseline(
 
         extracted: dict[str, Any] | None = None
         archive_sha = ""
+        archive_size = 0
+        extraction_failed = False
         used_archive = ""
         fallback_order = [chosen_name] + ([n for n in ("GrowtopiaInstaller.exe", "Growtopia.dmg") if n != chosen_name])
 
@@ -523,9 +523,10 @@ async def sync_bucket_client_baseline(
                     )
                     archive_sha = dl_sha
                     used_archive = cand_name
-                    chosen_size = dl_size
+                    archive_size = dl_size
                     break
                 except Exception as exc:
+                    extraction_failed = True
                     log.warning("extract failed for %s (%s): %s", cand_name, bucket_id, exc)
                     dl_path.unlink(missing_ok=True)
                     shutil.rmtree(work_dir / "stage1", ignore_errors=True)
@@ -534,6 +535,8 @@ async def sync_bucket_client_baseline(
             shutil.rmtree(work_dir, ignore_errors=True)
 
     if not extracted:
+        if extraction_failed:
+            _unextractable_installers.add(installer_key)
         return {"ok": False, "error": "Failed to extract both DMG and NSIS installer", "alerts": []}
 
     # Analyze extracted client binary
@@ -600,7 +603,7 @@ async def sync_bucket_client_baseline(
             "category": "CLIENT_UPDATE",
             "title": f"Extracted & Diffed Client Build {bucket_id} ({extracted['platform']})",
             "summary": (
-                f"Unpacked {used_archive} ({chosen_size // (1024 * 1024)} MB). "
+                f"Unpacked {used_archive} ({archive_size // (1024 * 1024)} MB). "
                 f"Recorded {diff_result.get('gamedata_diffs_recorded', 0)} GameData diffs & "
                 f"{diff_result.get('sprite_diffs_recorded', 0)} sprite cell diffs vs {prev_bucket}."
             ),
@@ -619,7 +622,7 @@ async def sync_bucket_client_baseline(
             "category": "CLIENT_UPDATE",
             "title": f"Extracted Full Client Baseline {bucket_id} ({extracted['platform']})",
             "summary": (
-                f"Unpacked {used_archive} ({chosen_size // (1024 * 1024)} MB): "
+                f"Unpacked {used_archive} ({archive_size // (1024 * 1024)} MB): "
                 f"{gd_counts.get('item_renderers', 0)} ItemRenderers, {gd_counts.get('ui_screens', 0)} RmlUi screens, "
                 f"{sig_cnt.get('on_rpcs', 0)} On* RPCs, {sig_cnt.get('item_ids', 0)} ITEM_ID_* constants indexed."
             ),

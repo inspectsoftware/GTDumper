@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import aiohttp
+
+MAX_RATE_LIMIT_RETRIES = 5
 
 SEVERITY_COLORS: dict[str, int] = {
     "LEAK": 0x10B981,      # Emerald — Unreleased / Pre-Release Leak!
@@ -16,6 +19,23 @@ SEVERITY_COLORS: dict[str, int] = {
     "UPDATE": 0x38BDF8,    # Sky — CDN Asset / Sprite / GameData Update
     "INFO": 0x64748B,      # Slate
 }
+
+
+async def _post(session: aiohttp.ClientSession, url: str, make_request: Callable[[], dict[str, Any]]) -> tuple[bool, str]:
+    for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+        async with session.post(url, **make_request()) as resp:
+            if resp.status == 429 and attempt < MAX_RATE_LIMIT_RETRIES:
+                await asyncio.sleep(_retry_delay(resp.headers.get("Retry-After")))
+                continue
+            return 200 <= resp.status < 300, f"HTTP {resp.status}"
+    return False, "HTTP 429"
+
+
+def _retry_delay(header: str | None) -> float:
+    try:
+        return min(max(float(header or 1), 0.0), 60.0) + 0.25
+    except ValueError:
+        return 1.0
 
 
 async def send_discord_webhook(
@@ -45,25 +65,20 @@ async def send_discord_webhook(
         embed["fields"] = fields
 
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(sock_connect=10, sock_read=12)) as session:
             if image_path and image_path.exists():
                 embed["image"] = {"url": f"attachment://{image_path.name}"}
-                form = aiohttp.FormData()
-                form.add_field("payload_json", json.dumps({"username": "GTDumper Radar", "embeds": [embed]}))
-                form.add_field(
-                    "files[0]",
-                    image_path.read_bytes(),
-                    filename=image_path.name,
-                    content_type="image/png",
-                )
-                async with session.post(webhook_url, data=form) as resp:
-                    ok = 200 <= resp.status < 300
-                    return ok, f"HTTP {resp.status}"
-            else:
-                body = {"username": "GTDumper Radar", "embeds": [embed]}
-                async with session.post(webhook_url, json=body) as resp:
-                    ok = 200 <= resp.status < 300
-                    return ok, f"HTTP {resp.status}"
+                image = image_path.read_bytes()
+
+                def multipart() -> dict[str, Any]:
+                    form = aiohttp.FormData()
+                    form.add_field("payload_json", json.dumps({"username": "GTDumper Radar", "embeds": [embed]}))
+                    form.add_field("files[0]", image, filename=image_path.name, content_type="image/png")
+                    return {"data": form}
+
+                return await _post(session, webhook_url, multipart)
+            body = {"username": "GTDumper Radar", "embeds": [embed]}
+            return await _post(session, webhook_url, lambda: {"json": body})
     except Exception as exc:
         return False, str(exc)
 
@@ -72,8 +87,7 @@ async def send_generic_webhook(webhook_url: str, event: dict[str, Any]) -> tuple
     if not webhook_url:
         return False, "No webhook URL configured"
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            async with session.post(webhook_url, json=event) as resp:
-                return 200 <= resp.status < 300, f"HTTP {resp.status}"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(sock_connect=10, sock_read=10)) as session:
+            return await _post(session, webhook_url, lambda: {"json": event})
     except Exception as exc:
         return False, str(exc)

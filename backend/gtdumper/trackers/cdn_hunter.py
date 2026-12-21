@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,8 @@ from ..parsers.gamedata import (
 from ..parsers.items_dat import ItemsDatBundle
 from ..parsers.sprite_diff import diff_rttex_sheets
 from .client_extractor import latest_extracted_baseline
+
+log = logging.getLogger("gtdumper.cdn")
 
 AKAMAI_BASE = "https://ubistatic-a.akamaihd.net/0098"
 
@@ -303,6 +307,19 @@ async def hunt_cdn_buckets(
     }
 
 
+def _is_cached_copy_current(cached_file: Path, last_modified: str, mutation: dict[str, Any]) -> bool:
+    """True when the file on disk was downloaded after the CDN last changed it."""
+    if not cached_file.exists():
+        return False
+    prev_modified = (mutation["previous"] or {}).get("last_modified") or ""
+    if prev_modified and last_modified and prev_modified != last_modified:
+        return False
+    try:
+        return cached_file.stat().st_mtime >= parsedate_to_datetime(last_modified).timestamp()
+    except (TypeError, ValueError):
+        return not mutation["changed"]
+
+
 async def scan_bucket_assets_and_diff(
     config: Config,
     db: Database,
@@ -355,8 +372,7 @@ async def scan_bucket_assets_and_diff(
             if local_base is None:
                 if apath.endswith(".rttex") and has_reference and apath not in known_paths and Path(apath).name not in item_sheets:
                     new_n_plus_1_sheets.append(res)
-                if not cached_file.exists() or mut["changed"]:
-                    need_dl = True
+                need_dl = True
             else:
                 local_sz = local_base.stat().st_size
                 cdn_sz = res["content_length"]
@@ -367,7 +383,7 @@ async def scan_bucket_assets_and_diff(
                 elif not cached_file.exists() and apath in GAMEDATA_WATCHLIST:
                     need_dl = True
 
-            if need_dl:
+            if need_dl and not _is_cached_copy_current(cached_file, res["last_modified"], mut):
                 to_download.append(res)
 
         # Download & diff changed assets (prioritize .rttex sprite sheets & high-value GameData!)
@@ -406,7 +422,8 @@ async def scan_bucket_assets_and_diff(
 
             if apath.endswith(".rttex") and baseline_bytes is not None:
                 try:
-                    diff_rep = diff_rttex_sheets(
+                    diff_rep = await asyncio.to_thread(
+                        diff_rttex_sheets,
                         sheet_name=Path(apath).name,
                         old_bytes=baseline_bytes,
                         new_bytes=raw,
@@ -418,13 +435,13 @@ async def scan_bucket_assets_and_diff(
                         inserted = db.record_sprite_diffs(bucket_id, diff_rep)
                         new_sprite_diffs.extend(inserted)
                 except Exception:
-                    pass
+                    log.exception("sprite diff failed for %s in bucket %s", apath, bucket_id)
             elif apath.lower().endswith("file.db") and baseline_bytes is not None:
                 # SQLite Chat Filter word-by-word diff!
                 tmp_old = config.snapshots_dir / "cdn" / "_tmp_old_file.db"
                 tmp_old.write_bytes(baseline_bytes)
                 try:
-                    cf_diff = diff_chat_filter_dbs(tmp_old, cached_file)
+                    cf_diff = await asyncio.to_thread(diff_chat_filter_dbs, tmp_old, cached_file)
                 except Exception:
                     cf_diff = None
                 finally:
@@ -454,7 +471,7 @@ async def scan_bucket_assets_and_diff(
                 # Semantic GameData diff!
                 old_txt = baseline_bytes.decode("utf-8", errors="replace")
                 new_txt = raw.decode("utf-8", errors="replace")
-                udiff = diff_text_unified(old_txt, new_txt, apath)
+                udiff = await asyncio.to_thread(diff_text_unified, old_txt, new_txt, apath)
                 semantic: dict[str, Any] = {}
                 cat = "GameData"
                 summary = f"Updated on CDN bucket {bucket_id} ({len(baseline_bytes)} -> {len(raw)} bytes)"

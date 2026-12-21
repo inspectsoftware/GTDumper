@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Coroutine
 
 from aiohttp import ClientSession, ClientTimeout, web
 
@@ -20,6 +21,8 @@ from .client_extractor import sync_bucket_client_baseline
 from .local_watcher import LocalGrowtopiaEngine
 from .telemetry import collect_full_telemetry, diff_telemetry, merge_telemetry_fallback
 
+log = logging.getLogger("gtdumper.scheduler")
+
 
 class IntelligenceHub:
     """Orchestrates all trackers, manages live WebSocket subscribers, and fires alerts."""
@@ -30,6 +33,8 @@ class IntelligenceHub:
         self.local = LocalGrowtopiaEngine(config, db)
         self.ws_clients: set[web.WebSocketResponse] = set()
         self._tasks: list[asyncio.Task[Any]] = []
+        self._webhook_locks = {"discord": asyncio.Lock(), "generic": asyncio.Lock()}
+        self._webhook_tasks: set[asyncio.Task[None]] = set()
         self._running = False
         self.scan_status: dict[str, Any] = {
             "telemetry_running": False,
@@ -61,11 +66,22 @@ class IntelligenceHub:
             if severity in allowed_sevs:
                 discord_url = self.db.get_setting("discord_webhook_url", "")
                 if discord_url:
-                    asyncio.create_task(send_discord_webhook(discord_url, evt, image_path=image_path))
+                    self._deliver_in_order("discord", send_discord_webhook(discord_url, evt, image_path=image_path))
                 generic_url = self.db.get_setting("generic_webhook_url", "")
                 if generic_url:
-                    asyncio.create_task(send_generic_webhook(generic_url, evt))
+                    self._deliver_in_order("generic", send_generic_webhook(generic_url, evt))
         return evt
+
+    def _deliver_in_order(self, target: str, delivery: Coroutine[Any, Any, tuple[bool, str]]) -> None:
+        async def run() -> None:
+            async with self._webhook_locks[target]:
+                ok, message = await delivery
+            if not ok:
+                log.warning("%s webhook delivery failed: %s", target, message)
+
+        task = asyncio.create_task(run())
+        self._webhook_tasks.add(task)
+        task.add_done_callback(self._webhook_tasks.discard)
 
     async def broadcast(self, message: dict[str, Any]) -> None:
         if not self.ws_clients:
@@ -173,9 +189,9 @@ class IntelligenceHub:
             prev = self.db.get_latest_telemetry()
             raw_curr = await collect_full_telemetry(self.config)
             curr = merge_telemetry_fallback(prev, raw_curr)
-            # Only record a new history point if we actually got fresh non-carried player data OR haven't logged recently
+            alerts = diff_telemetry(prev, curr)
             got_fresh_players = bool((raw_curr.get("detail") or {}).get("ok")) and int((raw_curr.get("detail") or {}).get("online_user") or 0) > 0
-            if got_fresh_players or not prev or not (prev.get("detail") or {}).get("online_user"):
+            if got_fresh_players or alerts or not prev or not (prev.get("detail") or {}).get("online_user"):
                 self.db.record_telemetry(curr)
             self.scan_status["last_telemetry_at"] = time.time()
 
@@ -191,7 +207,6 @@ class IntelligenceHub:
                     installer_last_modified=win.get("last_modified", ""),
                 )
 
-            alerts = diff_telemetry(prev, curr)
             for a in alerts:
                 await self.emit_event(
                     a["severity"], a["category"], a["title"], a["summary"], a.get("payload")
@@ -358,7 +373,7 @@ class IntelligenceHub:
                     try:
                         await self.run_local_sync()
                     except Exception:
-                        pass
+                        log.exception("local sync failed")
                 interval = int(self.db.get_setting("local_watch_interval_s", self.config.local_watch_interval_s))
                 await asyncio.sleep(max(10, interval))
 
@@ -368,7 +383,7 @@ class IntelligenceHub:
                     try:
                         await self.run_telemetry_poll()
                     except Exception:
-                        pass
+                        log.exception("telemetry poll failed")
                 interval = int(self.db.get_setting("telemetry_interval_s", self.config.telemetry_interval_s))
                 await asyncio.sleep(max(30, interval))
 
@@ -379,7 +394,7 @@ class IntelligenceHub:
                     try:
                         await self.run_cdn_hunt()
                     except Exception:
-                        pass
+                        log.exception("CDN hunt failed")
                 interval = int(self.db.get_setting("cdn_hunt_interval_s", self.config.cdn_hunt_interval_s))
                 await asyncio.sleep(max(60, interval))
 
@@ -401,7 +416,7 @@ class IntelligenceHub:
                             summary = f"#{entry['item_id']} {entry['name']} becomes tradeable on {entry['unlock_date']}."
                         await self.emit_event("UPDATE", "TRADE_UNLOCK", title, summary, entry)
                 except Exception:
-                    pass
+                    log.exception("unlock check failed")
                 await asyncio.sleep(900)  # Check every 15 minutes
 
         self._tasks = [

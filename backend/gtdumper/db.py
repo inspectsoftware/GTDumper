@@ -381,7 +381,7 @@ class Database:
             )
             for it in bundle.items
         ]
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM items")
             self._conn.executemany(
                 """
@@ -394,7 +394,6 @@ class Database:
                 """,
                 rows,
             )
-            self._conn.commit()
 
     def query_items(
         self,

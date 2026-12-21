@@ -33,6 +33,8 @@ export const AutomationView: React.FC = () => {
       const res = await apiPost('/api/settings', payload);
       setSettings(res.settings);
       setStatusMsg('saved, applied live');
+    } catch (err) {
+      setStatusMsg(`! ${err instanceof Error ? err.message : err}`);
     } finally {
       setSaving(false);
     }
@@ -40,8 +42,12 @@ export const AutomationView: React.FC = () => {
 
   const testWebhook = async () => {
     setStatusMsg('sending test discord embed…');
-    const res = await apiPost('/api/webhooks/test', { discord_webhook_url: settings.discord_webhook_url });
-    setStatusMsg(res.ok ? `webhook delivered (${res.message})` : `! webhook failed: ${res.message}`);
+    try {
+      const res = await apiPost('/api/webhooks/test', { discord_webhook_url: settings.discord_webhook_url });
+      setStatusMsg(res.ok ? `webhook delivered (${res.message})` : `! webhook failed: ${res.message}`);
+    } catch (err) {
+      setStatusMsg(`! ${err instanceof Error ? err.message : err}`);
+    }
   };
 
   return (

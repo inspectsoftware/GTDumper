@@ -302,7 +302,7 @@ def diff_telemetry(prev: dict[str, Any] | None, curr: dict[str, Any]) -> list[di
 
     if p_gt1.get("meta") and c_gt1.get("meta") and p_gt1["meta"] != c_gt1["meta"]:
         alerts.append({
-            "severity": "UPDATE",
+            "severity": "INFO",
             "category": "SERVER",
             "title": "server_data.php `meta` Token Rotated",
             "summary": f"Meta changed from `{p_gt1['meta'][:18]}...` to `{c_gt1['meta'][:18]}...`",
