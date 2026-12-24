@@ -142,6 +142,10 @@ python backend/tests/test_leaks.py
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the parts fit together. Bug reports and pull requests are welcome.
 
+## License
+
+The code is under the [MIT License](LICENSE). Growtopia artwork, including the art in the screenshots, is not covered by it.
+
 ## Disclaimer
 
 This is an unofficial fan project. It is not affiliated with or endorsed by Ubisoft or Growtopia. Growtopia and its artwork belong to their owners. Unreleased content can change or never ship.
