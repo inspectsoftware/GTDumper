@@ -114,11 +114,9 @@ fn splash_html(url: &str) -> String {
     async function waitReady() {{
       tries++;
       try {{
-        const r = await fetch(target + '/api/overview', {{ cache: 'no-store' }});
-        if (r.ok) {{
-          window.location.replace(target);
-          return;
-        }}
+        await fetch(target + '/api/overview', {{ cache: 'no-store', mode: 'no-cors' }});
+        window.location.replace(target);
+        return;
       }} catch (e) {{}}
       if (tries > 120) {{
         document.getElementById('err').textContent =

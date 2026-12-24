@@ -69,4 +69,4 @@ The bot reads these tables from a saved position, so a restart does not post the
 
 ## Access
 
-Without `INGEST_KEY` every endpoint is open, so keep the server on `127.0.0.1`. Responses allow any origin, so a web page open in your browser can reach a local server too; set a key to block changes from there. With a key, requests that change something need `Authorization: Bearer <key>`, and the UI asks for the key the first time it is needed.
+Without `INGEST_KEY` every endpoint is open, so keep the server on `127.0.0.1`. Requests from other websites are rejected by their `Origin`, and a loopback server answers only to `localhost`, `127.0.0.1` and `::1`, so a page open in your browser cannot reach it. With a key, requests that change something need `Authorization: Bearer <key>`, and the UI asks for the key the first time it is needed.

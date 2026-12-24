@@ -1,30 +1,14 @@
-"""aiohttp Web Application factory with CORS, lifecycle hooks & SPA hosting."""
+"""aiohttp Web Application factory with access checks, lifecycle hooks & SPA hosting."""
 
 from __future__ import annotations
-
-from typing import Any
 
 from aiohttp import web
 
 from ..config import Config, DEFAULT_CONFIG
 from ..db import Database
 from ..trackers.scheduler import IntelligenceHub
+from .access import build_access_middleware
 from .routes import register_routes
-
-
-@web.middleware
-async def cors_middleware(request: web.Request, handler: Any) -> web.StreamResponse:  # type: ignore[name-defined]
-    if request.method == "OPTIONS":
-        resp: web.StreamResponse = web.Response(status=204)
-    else:
-        try:
-            resp = await handler(request)
-        except web.HTTPException as ex:
-            resp = ex
-    resp.headers["Access-Control-Allow-Origin"] = "*"
-    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-    return resp
 
 
 def create_app(config: Config | None = None, start_monitors: bool = True) -> web.Application:
@@ -33,7 +17,7 @@ def create_app(config: Config | None = None, start_monitors: bool = True) -> web
     db = Database(cfg.db_path)
     hub = IntelligenceHub(cfg, db)
 
-    app = web.Application(client_max_size=256 * 1024 * 1024, middlewares=[cors_middleware])
+    app = web.Application(client_max_size=256 * 1024 * 1024, middlewares=[build_access_middleware(cfg)])
     app["config"] = cfg
     app["db"] = db
     app["hub"] = hub

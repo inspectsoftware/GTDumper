@@ -98,7 +98,7 @@ Set `PYTHONPATH` to `backend` first, as above.
 > [!WARNING]
 > High-priority alerts mention `@everyone`. Leave out the Mention Everyone permission if you don't want that.
 
-Run only one server per bot token, or every find is posted twice. Images carry the Growtopia Uncovered watermark; change it in [`watermark.py`](backend/gtdumper/parsers/watermark.py).
+Run only one server per bot token, or every find is posted twice. Images carry the Growtopia Uncovered watermark and Discord invite; change both in [`watermark.py`](backend/gtdumper/parsers/watermark.py).
 
 | Commands | For |
 | --- | --- |
