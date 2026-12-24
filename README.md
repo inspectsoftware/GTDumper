@@ -1,83 +1,147 @@
-# GTDumper v2.0 — Next-Gen Growtopia Update, Pre-Release Item & Code Intelligence Engine
+# GTDumper
 
-> **Detect new Growtopia items BEFORE official release, hunt unannounced Ubisoft Akamai CDN buckets, decode `items.dat` v27, convert `RTPACK/RTTXTR` sheets with 32×32 pixel diffing, inspect RmlUi C++ models & feature flags, diff binaries/APKs, and stream live telemetry + Discord alerts.**
+GTDumper watches Growtopia for new content and shows you what changed, often before it is announced. It compares sprite sheets, `items.dat`, game data and client builds, then reports the differences in a local web UI and, if you want, in Discord.
 
----
+![Overview: event feed and unreleased sprites](docs/images/overview.png)
 
-## Quick Start (Native Desktop GUI)
+| Leak radar | Sprite sheets | Items |
+| --- | --- | --- |
+| ![Leak radar](docs/images/radar.png) | ![Sprite sheet viewer](docs/images/sprites.png) | ![Item browser](docs/images/items.png) |
 
-1. **Double-click `GTDumper.exe`** right in `C:\Users\iso\Desktop\GTDumper` (or run `.\run.ps1`)!
-   - Opens a standalone native Windows dark-mode Desktop GUI window (Edge WebView2, no console window needed).
-   - Automatically starts and stops the local intelligence backend when you open/close the window.
-   - Use **`Ctrl+K`** anywhere to quick-jump across views, search all 16,580+ items, open any `.rttex` sprite sheet, or trigger a live CDN scan.
-   - Use **`Alt+←` / `Alt+→`** or the top breadcrumb bar to navigate back & forward smoothly.
+## What it does
 
-### Headless / CLI Mode
+- **Finds unreleased sprites.** Compares each sprite sheet cell by cell and flags new art that no item in `items.dat` uses yet. Related art is grouped into probable items, and a leak is marked as released once its item ships.
+- **Watches the CDN.** Looks for new Growtopia builds on the public download servers, including ones the official site does not link to yet.
+- **Reads `items.dat`** (versions 1 to 27): search every item, compare two versions, and see reserved `null_item` slots get filled.
+- **Tracks game data.** Diffs feature flags, item, tile and weather renderers, localization, store packs and UI screens.
+- **Compares client builds** for Windows, macOS and Android: new strings, symbols, RPC handlers and item constants.
+- **Follows the live game.** Server status, maintenance, players online, World of the Day and store versions.
+- **Renders items.** Animated previews, punch effects, weather machines and avatars wearing any combination of items.
+- **Sums up each update** in a recap you can share as an image or Markdown.
+
+## Quick start
+
+You need [Python](https://www.python.org/) 3.13 or newer and [Bun](https://bun.sh/) to build the UI. Commands are for PowerShell on Windows.
 
 ```powershell
-$env:PYTHONPATH = "C:\Users\iso\Desktop\GTDumper\backend"
-python -m gtdumper init                # Sync local install + live telemetry + Akamai CDN hunt
-.\run.ps1 -WebOnly                     # Serve Web UI only at http://127.0.0.1:8787
+git clone https://github.com/inspectsoftware/uncoverbot.git
+cd uncoverbot
+
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r backend/requirements.txt
+
+cd frontend
+bun install
+bun run build
+cd ..
+
+$env:PYTHONPATH = "backend"
+python -m gtdumper init
+python -m gtdumper serve
 ```
 
----
+Open <http://127.0.0.1:8787>. `init` does the first scan and takes a minute or two. After that, `serve` keeps scanning in the background.
 
-## Key Capabilities
+On macOS or Linux, activate with `source .venv/bin/activate` and use `export PYTHONPATH=backend`.
 
-1. **Pre-Release Akamai CDN Bucket Hunter (`0098/0DDMMYYYY[0-9]`)**
-   - Automatically tracks `growtopiagame.com/Growtopia-Installer.exe` & `Growtopia-mac.dmg` `302` redirects to resolve live Ubisoft Akamai bucket IDs.
-   - Proactively probes unannounced/staging date-channel buckets (e.g. discovering `0171220260` uploaded AFTER `0171220264`) and N+1 sprite sheet pages (`tiles_page19.rttex`, `player_cosmetics5.rttex`, etc.).
-2. **Pixel-Level 32×32 Pre-Release Sprite Diff & Unmapped Radar**
-   - Decodes Growtopia's `RTPACK` + `RTTXTR` textures natively to PNG.
-   - Compares every 32×32 (or 64×64) sprite cell against local baselines & previous CDN snapshots, cross-referencing `items.dat` v27.
-   - The radar lists each leak once, keeps particle effects apart, marks leaks that shipped ("released as X, 2 days later") and groups related art into probable items with a confidence score.
-   - Any brand-new cell not referenced in `items.dat` is flagged **`UNRELEASED_PRE_RELEASE`** with cropped 4× nearest-neighbor PNG previews, before/after views, and diff heatmaps!
-3. **Verified `items.dat` v1–v27+ Parser & Placeholder Tracker**
-   - 0-leftover binary decode of live Growtopia v5.63 `items.dat` v27 (16,580+ items, including v25 Hit FX, v27 Immortal tier tags, XML custom renderers, recipes, flags).
-   - Tracks reserved `null_itemXXXXX` placeholder slots and alerts the moment any slot flips.
-4. **Features & Code Changes Intelligence**
-   - Semantic YAML feature-flag diffs (`FeatureEnableFlags.yaml`, `GameplayFeaturesConfig.yaml`, `AuctionSystemConfig.yaml`, `SeedDiary.yaml`, `WeatherTypes.yaml`, etc.).
-   - RmlUi C++ `data-model`, expression binding & `data-event-*` hook extractor across all UI screens.
-   - Static PE / ELF (`libgrowtopia.so` inside Android `.apk`) / Mach-O binary analyzer & code-change differ (packer detection, section entropy, `On*` RPC handlers, `ITEM_ID_*` constants, C++ symbols, `action|` commands, URLs).
-5. **GameData Deep Intelligence**
-   - Custom XML Renderers (`ItemRenderers`, `TileRenderers`, `NPCRenderers`, `WeatherRenderers`, `WorldRenderers`), `SpecialAbilitiesAndBuffs.xml`, `BattlePets.xml`, `Localization.xml` (with native Growtopia color-code rendering!), `Localization/file.db` SQLite chat filter DB, `iapFallbacks.json`, and `player_tribute.dat`.
-6. **Live Telemetry & Automation**
-   - Continuous polling of `growtopia1.com` & `growtopia2.com` `server_data.php` (maintenance alerts, `meta` hash rotation, and all 3 beta/staging servers: `grow-main-test`, `grow-release-test`, `grow-live-test`), online player count, World of the Day, and iOS/Android/Windows/macOS release channels.
-   - Real-time WebSocket feed + Discord Rich Embed webhooks with cropped PNG sprite attachments + Markdown changelog exporter.
-   - Hotfix files the running game downloads into its cache are diffed and alerted on. An alert goes to the owner when the PC pusher, telemetry or CDN hunt goes quiet, and again when it recovers.
-7. **Items, Updates & Versions**
-   - Item pages with animated preview, how to get it, price, leak-to-release timeline and splice tree, plus a trade unlock calendar and feature dossiers.
-   - One recap per game update (page, shareable PNG, Markdown and a Discord post), and a comparison of any two archived `items.dat` versions.
-   - Previews for item, tile, NPC, world and weather renderers.
-8. **Storage & Backups**
-   - A daily compressed database backup in `data/backups`, followed by cleanup of old CDN copies, old before/heatmap images and dense telemetry. Limits and a manual run are in the **watchers** view.
+**Install Growtopia on the same machine for the best results.** GTDumper reads your installed copy as the baseline to compare against. Without it, there is no `items.dat` and few sprite sheets to check, so few leaks are found. The folder is detected automatically; set `GTDUMPER_GT_DIR` if yours is elsewhere.
 
-### Discord commands added with these
+The first scan only sets the baseline. New finds appear as the game changes.
+
+### Desktop app (Windows, optional)
+
+A small window around the same UI that starts and stops the server for you. It needs [Rust](https://rustup.rs/), and Python with the packages above on your `PATH`.
+
+```powershell
+cd desktop
+cargo build --release
+cd ..
+Copy-Item desktop\target\release\GTDumper.exe .
+.\run.ps1
+```
+
+`.\run.ps1 -WebOnly` runs the web UI without the window.
+
+### Keyboard
+
+| Key | Action |
+| --- | --- |
+| `1` to `9`, `0` | Switch view |
+| `Ctrl+K` | Search items, sheets and commands |
+| `F2` / `F3` / `F4` / `F5` | CDN hunt / full sweep / telemetry / local sync |
+| `Alt+←` / `Alt+→` | Back / forward |
+
+## Command line
+
+Set `PYTHONPATH` to `backend` first, as above.
 
 | Command | Does |
 | --- | --- |
-| `/leaks` | Leaks by state (unreleased, items, released, particles) and sheet, with page buttons |
-| `/watch`, `/unwatch`, `/watches` | Personal alerts for an item, sheet or keyword; only you are pinged |
-| `/compare` | Differences between two archived `items.dat` versions |
-| `/recap` | The recap and image of a game update |
+| `python -m gtdumper init` | Sync the local install, poll the servers and scan the CDN once |
+| `python -m gtdumper serve --port 8787` | Run the web UI, API and background scans |
+| `python -m gtdumper parse-items items.dat --out items.json` | Decode `items.dat` to JSON |
+| `python -m gtdumper diff-items old.dat new.dat` | Summarize what changed between two versions |
+| `python -m gtdumper rttex sheet.rttex out.png` | Convert a sprite sheet to PNG |
+| `python -m gtdumper diff-sprites old.rttex new.rttex --items-dat items.dat` | Compare two sprite sheets |
+| `python -m gtdumper diff-binary old.apk new.apk` | Compare two client builds |
+| `python -m gtdumper diff-gamedata old_dir new_dir` | Compare two `GameData` folders |
+| `python -m gtdumper push` | Send your local `items.dat` and cache changes to a hosted server |
 
-Item, sheet and version options autocomplete as you type.
+## Discord bot
 
----
+1. Create an application with a bot in the [Discord Developer Portal](https://discord.com/developers/applications).
+2. Invite it with the `bot` and `applications.commands` scopes. Give it permission to view channels, send messages, embed links, attach files and mention everyone. `/roles` also needs Manage Roles.
+3. Create a category with these text channels: `item-leaks`, `sprites`, `code-diffs`, `gamedata`, `items-info`, `servers-status`. Posts for a missing channel go to `items-info`.
+4. Copy `.env.example` to `.env`, fill in `DISCORD_BOT_TOKEN` and `DISCORD_CATEGORY_ID`, and restart `serve`.
 
-## Power-User CLI Commands
+> [!WARNING]
+> High-priority alerts mention `@everyone`. Leave out the Mention Everyone permission if you don't want that.
 
-```powershell
-$env:PYTHONPATH = "C:\Users\iso\Desktop\GTDumper\backend"
+Run only one server per bot token, or every find is posted twice. Images carry the Growtopia Uncovered watermark; change it in [`watermark.py`](backend/gtdumper/parsers/watermark.py).
 
-python -m gtdumper init                                # Local sync + telemetry + CDN pre-release hunt
-python -m gtdumper serve --port 8787                   # Start Web UI + API + WebSockets + Watchers
-python -m gtdumper parse-items <items.dat> [--out out.json]
-python -m gtdumper diff-items <old.dat> <new.dat>
-python -m gtdumper rttex <sheet.rttex> [out.png]
-python -m gtdumper diff-sprites <old.rttex> <new.rttex> --items-dat <items.dat>
-python -m gtdumper diff-binary <old.apk|exe> <new.apk|exe>
-python -m gtdumper diff-gamedata <old_dir> <new_dir>
+| Commands | For |
+| --- | --- |
+| `/leaks`, `/priority`, `/buckets`, `/hunt` | Current leaks, top finds, CDN builds, scan now |
+| `/item`, `/showitem`, `/animate`, `/wear`, `/sound` | Look up and preview items |
+| `/howtoget`, `/recipe`, `/unlocks`, `/lifecycle` | How to get an item, splicing, trade unlocks, history |
+| `/sheet`, `/sprite`, `/showcase` | Sprite sheets and cells |
+| `/recap`, `/compare`, `/dossiers` | Updates, `items.dat` versions, upcoming features |
+| `/watch`, `/unwatch`, `/watches` | Personal alerts for an item, sheet or keyword |
+| `/status`, `/roles`, `/items-upload` | Server status, ping roles, load a newer `items.dat` |
+
+For plain alerts without a bot, add a Discord or JSON webhook in the **watchers** view.
+
+## Hosting it
+
+The `Dockerfile` builds the UI and server. Keep `/app/data` on a volume.
+
+```bash
+docker build -t gtdumper .
+docker run -d -p 8787:8787 -v gtdumper-data:/app/data -e INGEST_KEY=your-long-random-secret gtdumper
 ```
 
-See [MASTER_PLAN.md](./MASTER_PLAN.md) for the complete architecture specification.
+> [!IMPORTANT]
+> Always set `INGEST_KEY` on a server others can reach. Without it, anyone can change settings, start scans and upload files. With it, visitors can only read.
+
+A server has no Growtopia install, so it cannot get `items.dat` by itself. On a PC with the game, set `PUSH_URL` to your server's address and `INGEST_KEY` to the same secret in `.env`, then run `python -m gtdumper push`.
+
+All settings are described in [`.env.example`](.env.example). Scan intervals, webhooks, backups and cleanup are in the **watchers** view.
+
+## Development
+
+Run `python -m gtdumper serve`, then `bun run dev` in `frontend/` for a UI with hot reload on port 5173.
+
+Each test is a script:
+
+```powershell
+python backend/tests/test_leaks.py
+```
+
+`test_core.py` and `test_item_animator.py` need a Growtopia install. `test_core.py` also uses the live servers, needs a finished `init`, and fails when there are no unreleased sprites to find.
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the parts fit together. Bug reports and pull requests are welcome.
+
+## Disclaimer
+
+This is an unofficial fan project. It is not affiliated with or endorsed by Ubisoft or Growtopia. Growtopia and its artwork belong to their owners. Unreleased content can change or never ship.

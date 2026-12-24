@@ -1,4 +1,4 @@
-"""Automatic background pusher: syncs `cache/items.dat` AND live hotfix `cache/` files to Railway."""
+"""Automatic background pusher: syncs `cache/items.dat` AND live hotfix `cache/` files to a hosted server."""
 
 from __future__ import annotations
 
