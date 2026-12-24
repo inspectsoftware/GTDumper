@@ -44,6 +44,23 @@ class Layer:
     rotation: float
     tint: tuple[float, ...]
     context: Context
+    screen_width: float = 0.0
+
+
+@dataclass(frozen=True)
+class Swarm:
+    """Many small sprites that drift or twinkle. `fall` and `drift` count whole screens per loop, so the loop has no jump."""
+
+    sprite: str
+    cell_px: int
+    cells: tuple[tuple[int, int], ...]
+    count: int
+    size: float
+    fall: int = 0
+    drift: int = 0
+    reach: float = 1.0
+    turn: float = 0.0
+    twinkle: bool = False
 
 
 @dataclass
@@ -52,7 +69,7 @@ class Weather:
     sprites: dict[str, dict[str, Any]] = field(default_factory=dict)
     motions: dict[str, list[tuple[str, float, Callable[[float], float]]]] = field(default_factory=dict)
     frames: dict[str, tuple[float, list[tuple[int, int]]]] = field(default_factory=dict)
-    layers: list[Layer] = field(default_factory=list)
+    layers: list[Layer | Swarm] = field(default_factory=list)
 
 
 def _floats(text: str | None) -> tuple[float, ...]:
@@ -179,6 +196,9 @@ class WeatherCanvas:
 
     def _fit(self, layer: Layer, image: Image.Image) -> tuple[float, float, float]:
         """`(x scale, y scale, wrap width)` for a layer, following the sprite that fills the screen height."""
+        if layer.screen_width:
+            scale = layer.screen_width * WIDTH / image.width
+            return scale, scale, image.width * scale
         fit = self._source(layer.context.fit_sprite)[0] or image
         sy = HEIGHT / (fit.height + layer.context.fit_padding)
         sx = WIDTH / fit.width if layer.context.stretch else sy
@@ -204,6 +224,9 @@ class WeatherCanvas:
         camera = CAMERA_SWING * WIDTH * math.sin(2 * math.pi * index / FRAMES)
         canvas = np.zeros((HEIGHT, WIDTH, 3), dtype=np.float32)
         for layer in self.weather.layers:
+            if isinstance(layer, Swarm):
+                self._draw_swarm(canvas, layer, index / FRAMES)
+                continue
             image, cell = self._source(layer.sprite, elapsed)
             if image is None:
                 continue
@@ -234,6 +257,25 @@ class WeatherCanvas:
                        layer.additive, alpha * (tint[3] if len(tint) > 3 else 1.0), tint[:3])
         return Image.fromarray((canvas.clip(0, 1) * 255).astype(np.uint8), "RGB")
 
+    def _draw_swarm(self, canvas: np.ndarray, swarm: Swarm, phase: float) -> None:
+        sheet = self._source(swarm.sprite)[0]
+        if sheet is None:
+            return
+        rng = np.random.default_rng([swarm.count, *swarm.sprite.encode()])
+        for x, y, scale, beat in rng.random((swarm.count, 4)):
+            cx, cy = swarm.cells[int(beat * len(swarm.cells))]
+            edge = max(2, round(swarm.size * WIDTH * (0.6 + 0.4 * scale)))
+            key = (swarm.sprite, (cx, cy), edge)
+            if key not in self._resized:
+                px = swarm.cell_px
+                cell = sheet.crop((cx * px, cy * px, cx * px + px, cy * px + px)).convert("RGBA")
+                self._resized[key] = cell.rotate(swarm.turn).resize((edge, edge), Image.Resampling.BILINEAR)
+            pixels = np.asarray(self._resized[key], dtype=np.float32) / 255
+            left = (x + swarm.drift * phase) % 1.0 * (WIDTH + edge) - edge
+            top = (y + swarm.fall * phase) % 1.0 * (HEIGHT * swarm.reach + edge) - edge
+            alpha = 0.6 + 0.4 * math.sin(2 * math.pi * (phase * 2 + beat)) if swarm.twinkle else 1.0
+            self._draw(canvas, pixels, round(left), round(top), 0, False, alpha, (1.0, 1.0, 1.0))
+
     @staticmethod
     def _draw(
         canvas: np.ndarray, pixels: np.ndarray, left: int, top: int, period: int,
@@ -256,17 +298,27 @@ class WeatherCanvas:
         canvas[y0:y1, shown] = np.minimum(behind + light, 1.0) if additive else light + behind * (1 - coverage)
 
 
-def render_weather_gif(weather: Weather, load_sheet: SheetLoader) -> tuple[bytes, int] | None:
-    """`(gif bytes, frame count)`, or None when none of the artwork is available. Particles are not drawn."""
+def render_weather_frames(weather: Weather, load_sheet: SheetLoader) -> list[Image.Image]:
+    """One loop of `FRAMES` pictures, or an empty list when none of the artwork is available. XML particles are not drawn."""
     canvas = WeatherCanvas(weather, load_sheet)
-    if not weather.layers or not canvas.has_art():
-        return None
-    frames = [canvas.frame(i) for i in range(FRAMES)]
-    sample = Image.new("RGB", (WIDTH, HEIGHT * 4))
+    if not canvas.has_art():
+        return []
+    return [canvas.frame(i) for i in range(FRAMES)]
+
+
+def encode_shared_palette_gif(frames: list[Image.Image], frame_ms: int) -> bytes:
+    width, height = frames[0].size
+    sample = Image.new("RGB", (width, height * 4))
     for row in range(4):
-        sample.paste(frames[row * FRAMES // 4], (0, row * HEIGHT))
+        sample.paste(frames[row * len(frames) // 4], (0, row * height))
     palette = sample.quantize(255, method=Image.Quantize.MEDIANCUT)
     packed = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f in frames]
     out = io.BytesIO()
-    packed[0].save(out, "GIF", save_all=True, append_images=packed[1:], duration=FRAME_MS, loop=0, optimize=False)
-    return out.getvalue(), len(frames)
+    packed[0].save(out, "GIF", save_all=True, append_images=packed[1:], duration=frame_ms, loop=0, optimize=False)
+    return out.getvalue()
+
+
+def render_weather_gif(weather: Weather, load_sheet: SheetLoader) -> tuple[bytes, int] | None:
+    """`(gif bytes, frame count)`, or None when none of the artwork is available."""
+    frames = render_weather_frames(weather, load_sheet)
+    return (encode_shared_palette_gif(frames, FRAME_MS), len(frames)) if frames else None

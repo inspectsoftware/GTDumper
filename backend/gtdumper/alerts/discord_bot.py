@@ -49,7 +49,7 @@ from .leaks import (
     group_probable_items,
     leak_kind,
 )
-from .previews import item_preview, recap_image, renderer_preview
+from .previews import item_preview, recap_image, renderer_preview, weather_machine_frames
 from .priority_sorter import (
     infer_how_to_obtain,
     infer_release_status,
@@ -1855,7 +1855,7 @@ class DiscordBot:
                     if parent and parent["name"].lower() == ing["name"][:-5].lower():
                         ing = parent
                 if ing:
-                    im_ing = await self.render_item_preview_pil(ing)
+                    im_ing = await item_preview(self.hub, ing)
                     recipe_ings.append((ing["name"], im_ing))
                 else:
                     recipe_ings.append((f"#{rid}", None))
@@ -1872,6 +1872,7 @@ class DiscordBot:
             recipe_ings,
             12,
             130,
+            await weather_machine_frames(self.hub, it),
         )
         att_name = f"showitem_{it['id']}.gif"
         embed = {

@@ -53,6 +53,11 @@ from .watermark import (
     _make_diagonal_stamp,
     _text_size,
 )
+from .weather_renderer import FRAME_MS as WEATHER_FRAME_MS
+from .weather_renderer import HEIGHT as WEATHER_HEIGHT
+from .weather_renderer import WIDTH as WEATHER_WIDTH
+from .weather_renderer import encode_shared_palette_gif
+from .weather_scenes import is_weather_machine
 
 
 def _fmt_grow(seconds: int) -> str:
@@ -114,6 +119,18 @@ def _load_official_icon(
     cs = guess_cell_size(tex, sh.width, sh.height)
     crop = _crop_rect(sh, tx, ty, cs, cs)
     return crop if _is_non_empty(crop, 4) else None
+
+
+def _switched_on_cells(item: dict[str, Any], get_sheet: Callable[[str], Image.Image | None]) -> list[Image.Image]:
+    """The two blinking cells that follow a weather machine's switched-off cell."""
+    texture = str(item.get("texture") or "")
+    sheet = get_sheet(texture) if texture else None
+    if sheet is None:
+        return []
+    size = guess_cell_size(texture, sheet.width, sheet.height)
+    x, y = int(item.get("texture_x") or 0), int(item.get("texture_y") or 0)
+    cells = [_crop_rect(sheet, x + step, y, size, size) for step in (1, 2) if (x + step + 1) * size <= sheet.width]
+    return [cell for cell in cells if _is_non_empty(cell, 4)]
 
 
 def _compose_on_avatar(
@@ -239,8 +256,11 @@ def render_showitem_sheet_gif(
     recipe_ingredients: list[tuple[str, Image.Image | None]] | None = None,
     num_frames: int = 12,
     frame_ms: int = 130,
+    weather_frames: list[Image.Image] | None = None,
 ) -> tuple[bytes, int]:
     """Render a complete, studio-grade animated `/showitem` dossier sheet GIF for ANY Growtopia item."""
+    if weather_frames:
+        num_frames, frame_ms = len(weather_frames), WEATHER_FRAME_MS
     sheet_cache: dict[str, Image.Image | None] = {}
 
     def get_sheet(ref: str) -> Image.Image | None:
@@ -586,7 +606,7 @@ def render_showitem_sheet_gif(
                             anim_cells.append(c)
 
         preview_src = anim_cells if len(anim_cells) > 1 else ([raw_cell] if raw_cell is not None else (anim_cells or ([icon_img] if icon_img is not None else [])))
-        if preview_src:
+        if preview_src and not weather_frames:
             def _r_tile(fi: int, tot: int, pw: int, ph: int) -> tuple[Image.Image, str]:
                 src = preview_src[(fi // 3) % len(preview_src)]
                 s = max(1, min(3, (pw - 24) // max(1, src.width), (ph - 24) // max(1, src.height)))
@@ -596,8 +616,19 @@ def render_showitem_sheet_gif(
                 return out, ("ANIMATED SPRITE" if len(preview_src) > 1 else "SPRITE PREVIEW")
             stages.append({"label": "SPRITE PREVIEW", "accent": (134, 239, 172, 235), "render": _r_tile})
 
+        lit_cells = _switched_on_cells(item, get_sheet) if is_weather_machine(item) else []
+        if lit_cells:
+            def _r_lit(fi: int, tot: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+                src = lit_cells[(fi // 4) % len(lit_cells)]
+                s = max(1, min(4, (pw - 16) // src.width, (ph - 16) // src.height))
+                up = src.resize((src.width * s, src.height * s), Image.Resampling.NEAREST)
+                out = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+                out.alpha_composite(up, ((pw - up.width) // 2, (ph - up.height) // 2))
+                return out, "SWITCHED ON"
+            stages.append({"label": "SWITCHED ON", "accent": (253, 224, 71, 235), "render": _r_lit})
+
         # Placed 3x3 world wall/block tiling preview for non-wearable blocks!
-        if not is_wearable and raw_cell is not None and _is_non_empty(raw_cell, 4):
+        if not is_weather_machine(item) and not is_wearable and raw_cell is not None and _is_non_empty(raw_cell, 4):
             def _r_world(fi: int, tot: int, pw: int, ph: int) -> tuple[Image.Image, str]:
                 src = preview_src[(fi // 3) % len(preview_src)] if preview_src else raw_cell
                 tile_px = 36
@@ -648,6 +679,8 @@ def render_showitem_sheet_gif(
     pad_x = 18
 
     board_w = max(690, pad_x * 2 + cols * cell_w + (cols - 1) * gap)
+    if weather_frames:
+        board_w = max(690, pad_x * 2 + (cell_w + gap if stages else 0) + WEATHER_WIDTH)
 
     f_title = _load_font(20, bold=True)
     f_pill = _load_font(10, bold=True)
@@ -699,7 +732,7 @@ def render_showitem_sheet_gif(
     fx_strip_h = (22 + len(fx_lines) * 15) if fx_lines else 0
     footer_h = 44
 
-    grid_h = rows * cell_h + (rows - 1) * gap
+    grid_h = WEATHER_HEIGHT + label_h if weather_frames else rows * cell_h + (rows - 1) * gap
     board_h = header_h + grid_h + (10 + fx_strip_h if fx_strip_h else 0) + 14 + footer_h
 
     # ---------------- Pre-render Static Chrome + Watermark ----------------
@@ -764,17 +797,26 @@ def render_showitem_sheet_gif(
         d.text((tx0, ty), flags_line[:92], font=f_body, fill=(135, 155, 182, 210))
 
     # Draw Showcase Panel Boxes
-    panel_rects: list[tuple[int, int]] = []
-    for idx in range(len(stages)):
-        r, c = divmod(idx, cols)
-        items_in_row = min(cols, len(stages) - r * cols)
-        row_w = items_in_row * cell_w + (items_in_row - 1) * gap
-        row_x0 = (board_w - row_w) // 2
-        px = row_x0 + c * (cell_w + gap)
-        py = header_h + r * (cell_h + gap)
-        panel_rects.append((px, py))
-        d.rounded_rectangle([px, py, px + cell_w, py + cell_h], radius=8, fill=(16, 22, 34, 225), outline=(46, 60, 82, 195), width=1)
-        d.line([(px + 8, py + panel_h), (px + cell_w - 8, py + panel_h)], fill=(46, 58, 78, 130), width=1)
+    panel_rects: list[tuple[int, int, int, int]] = []
+    if weather_frames:
+        side_h = (grid_h - (len(stages) - 1) * gap) // max(1, len(stages))
+        side_x = (board_w - WEATHER_WIDTH - (gap + cell_w if stages else 0)) // 2
+        panel_rects = [(side_x, header_h + i * (side_h + gap), cell_w, side_h - label_h) for i in range(len(stages))]
+        panel_rects.append((side_x + (cell_w + gap if stages else 0), header_h, WEATHER_WIDTH, WEATHER_HEIGHT))
+
+        def _r_weather(fi: int, tot: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+            return weather_frames[fi].convert("RGBA"), "WEATHER IN WORLD"
+        stages.append({"label": "WEATHER IN WORLD", "accent": (125, 211, 252, 235), "render": _r_weather})
+    else:
+        for idx in range(len(stages)):
+            r, c = divmod(idx, cols)
+            items_in_row = min(cols, len(stages) - r * cols)
+            row_w = items_in_row * cell_w + (items_in_row - 1) * gap
+            row_x0 = (board_w - row_w) // 2
+            panel_rects.append((row_x0 + c * (cell_w + gap), header_h + r * (cell_h + gap), panel_w, panel_h))
+    for px, py, w, h in panel_rects:
+        d.rounded_rectangle([px, py, px + w, py + h + label_h], radius=8, fill=(16, 22, 34, 225), outline=(46, 60, 82, 195), width=1)
+        d.line([(px + 8, py + h), (px + w - 8, py + h)], fill=(46, 58, 78, 130), width=1)
 
     # Optional Special Effects Strip below Grid
     if fx_strip_h:
@@ -800,15 +842,19 @@ def render_showitem_sheet_gif(
         frame = base_bg.copy()
         df = ImageDraw.Draw(frame)
         for s_idx, st in enumerate(stages):
-            px, py = panel_rects[s_idx]
-            img_frame, sub_label = st["render"](f_idx, num_frames, panel_w, panel_h)
+            px, py, w, h = panel_rects[s_idx]
+            img_frame, sub_label = st["render"](f_idx, num_frames, w, h)
             frame.alpha_composite(img_frame, (px, py))
             lbl = sub_label or st["label"]
             bb = df.textbbox((0, 0), lbl, font=f_lbl)
             lw, lh = bb[2] - bb[0], bb[3] - bb[1]
             accent = st.get("accent", (195, 210, 228, 228))
-            df.text((px + (cell_w - lw) // 2 - bb[0], py + panel_h + (label_h - lh) // 2 - bb[1]), lbl, font=f_lbl, fill=accent)
-        gif_frames.append(frame.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=255))
+            df.text((px + (w - lw) // 2 - bb[0], py + h + (label_h - lh) // 2 - bb[1]), lbl, font=f_lbl, fill=accent)
+        rgb = frame.convert("RGB")
+        gif_frames.append(rgb if weather_frames else rgb.convert("P", palette=Image.Palette.ADAPTIVE, colors=255))
+
+    if weather_frames:
+        return encode_shared_palette_gif(gif_frames, frame_ms), num_frames
 
     buf = io.BytesIO()
     gif_frames[0].save(

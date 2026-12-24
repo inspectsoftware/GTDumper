@@ -21,7 +21,7 @@ from ..alerts.intelligence_tools import (
     scan_trade_lock_calendar,
 )
 from ..alerts.leaks import collect_leaks, count_leaks, filter_leaks, group_probable_items
-from ..alerts.previews import recap_image, renderer_preview
+from ..alerts.previews import recap_image, renderer_preview, weather_machine_frames
 from ..alerts.priority_sorter import infer_how_to_obtain, infer_release_status
 from ..alerts.recap import build_recap, recap_markdown, recap_summary
 from ..alerts.webhooks import send_discord_webhook
@@ -364,7 +364,8 @@ def register_routes(app: web.Application, hub: IntelligenceHub) -> None:
         obtain = infer_how_to_obtain(item, db, hub.local.gamedata_snapshot)
         rel_st = infer_release_status(item)
         gif_bytes, _ = await asyncio.to_thread(
-            render_showitem_sheet_gif, item, obtain, rel_st, _load_sh, rdata, recipe_ings, 12, 130
+            render_showitem_sheet_gif, item, obtain, rel_st, _load_sh, rdata, recipe_ings, 12, 130,
+            await weather_machine_frames(hub, item),
         )
         return web.Response(body=gif_bytes, content_type="image/gif", headers={"Cache-Control": "public, max-age=3600"})
 

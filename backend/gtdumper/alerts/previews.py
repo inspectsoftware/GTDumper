@@ -13,7 +13,8 @@ from PIL import Image
 from ..parsers.item_animator import _compose_layers_onto_tile, _crop_rect, parse_item_renderer_full, render_renderer_gif
 from ..parsers.rttex import crop_sprite_cell, decode_rttex_file, guess_cell_size, image_to_png_bytes
 from ..parsers.visual_studio import render_showcase_card_png
-from ..parsers.weather_renderer import parse_weather, render_weather_gif
+from ..parsers.weather_renderer import parse_weather, render_weather_frames, render_weather_gif
+from ..parsers.weather_scenes import built_in_weather, is_weather_machine, weather_renderer_file
 
 if TYPE_CHECKING:
     from ..trackers.scheduler import IntelligenceHub
@@ -88,6 +89,19 @@ async def item_preview(hub: IntelligenceHub, item: dict[str, Any]) -> Image.Imag
         return None
     x, y = int(item.get("texture_x") or 0), int(item.get("texture_y") or 0)
     return crop_sprite_cell(sheet, x, y, cell_size=guess_cell_size(texture, sheet.width, sheet.height), scale=1)
+
+
+async def weather_machine_frames(hub: IntelligenceHub, item: dict[str, Any]) -> list[Image.Image]:
+    """One loop of the background a weather machine switches on, or an empty list when its look is not known."""
+    if not is_weather_machine(item):
+        return []
+    path = hub.local.find_renderer_xml(weather_renderer_file(item))
+    weather = await asyncio.to_thread(parse_weather, path) if path else built_in_weather(item)
+    if weather is None:
+        return []
+    for sprite in weather.sprites.values():
+        await hub.ensure_cdn_sheet(sprite["file"])
+    return await asyncio.to_thread(render_weather_frames, weather, partial(load_picture, hub))
 
 
 async def renderer_preview(hub: IntelligenceHub, path: Path, scale: int = 4) -> tuple[bytes, str, int] | None:

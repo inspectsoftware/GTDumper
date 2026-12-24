@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import time
 from dataclasses import fields
@@ -223,6 +224,24 @@ def test_compare_and_recap_two_versions() -> None:
         versions._diff_files.cache_clear()
 
 
+def test_showitem_draws_an_item_with_a_splice_recipe() -> None:
+    with feed_bot() as (bot, _discord, db):
+        async def no_download(_name: str) -> None:
+            return None
+
+        bot.download_sheet = no_download
+        bot.hub.ensure_cdn_sheet = no_download
+        for iid, name, recipe in ((10, "Rock", (0, 0)), (11, "Rock Seed", (0, 0)), (12, "Lava", (0, 0)), (13, "Lava Seed", (0, 0)), (14, "Comet", (11, 13))):
+            add_item(db, iid, name, "tiles_page1.rttex", 1)
+            record_json = json.dumps({
+                "id": iid, "name": name, "texture": "tiles_page1.rttex", "is_seed": name.endswith("Seed"),
+                "recipe_0": recipe[0], "recipe_1": recipe[1],
+            })
+            db._conn.execute("UPDATE items SET full_json = ? WHERE id = ?", (record_json, iid))
+        _payload, files = asyncio.run(bot.cmd_showitem("Comet"))
+        assert files and files[0][1].startswith(b"GIF8")
+
+
 if __name__ == "__main__":
     test_watch_pings_only_that_person_once()
     test_watch_commands_are_private_and_validated()
@@ -232,4 +251,5 @@ if __name__ == "__main__":
     test_health_alerts_ping_only_the_owner()
     test_every_command_fits_discord_limits()
     test_compare_and_recap_two_versions()
+    test_showitem_draws_an_item_with_a_splice_recipe()
     print("PASS: watches, autocomplete, paging, compare, recap and health routing")
