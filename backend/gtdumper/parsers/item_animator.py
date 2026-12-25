@@ -99,6 +99,13 @@ HAND_SLOT_ORIGINS: dict[str, tuple[int, int]] = {
     "RenderBackHandItem": (12, 5),
 }
 
+ARM_OF_HAND_RULE: dict[str, str] = {"RenderHandItem": "arm2Angle", "RenderBackHandItem": "arm1Angle"}
+SHOULDERS: dict[str, tuple[int, int]] = {"RenderHandItem": (-7, 2), "RenderBackHandItem": (8, 2)}
+SURROUNDING_RULES = ("RenderInFront", "RenderBehind")
+FEET_Y = 15
+GROUND_CONTACT_PX = 6
+ACTION_OF_MODE: dict[str, str] = {"IDLE": "idle", "MOVE": "walk", "PUNCH": "punch"}
+
 ALT_FORM_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("dark", "DARK"),
     ("light", "LIGHT"),
@@ -262,6 +269,106 @@ def _particle_scale(p_elem: ET.Element | None) -> float:
     return max(0.4, min(2.0, max(scales, default=1.0)))
 
 
+_RE_Z_ROTATION = re.compile(r"\s*(-?\d+(?:\.\d+)?)\s*,\s*0\s*,\s*0\s*,\s*1\s*")
+
+
+def _states_held_in(root: ET.Element, mode: str) -> dict[str, str]:
+    """The one value every state machine of a renderer rests in while the item is in `mode`."""
+    held: dict[str, str] = {}
+    for machine in root.iter("StateMachine"):
+        name = machine.attrib.get("name", "").lower()
+        values = [st.attrib["name"].lower() for st in machine.iter("State") if st.attrib.get("name")]
+        if values:
+            held[name] = min(values, key=lambda value: _state_rank(name, value, mode))
+    return held
+
+
+def _state_holds(state: str, held: dict[str, str]) -> bool:
+    tokens = _state_tokens(state)
+    return not tokens or any(held.get(machine) == value for machine, value in tokens)
+
+
+def _parse_arm_pose(root: ET.Element, mode: str, held: dict[str, str]) -> dict[str, Any]:
+    """Arm angles (clockwise degrees, 0 hangs down) and which arms cover the held item."""
+    pose: dict[str, Any] = {"arm1Angle": 0.0, "arm2Angle": 0.0}
+
+    def walk(node: ET.Element) -> None:
+        actions = node.attrib.get("onAction", "").lower()
+        if actions and ACTION_OF_MODE[mode] not in actions.split("|"):
+            return
+        if not _state_holds(node.attrib.get("onState", ""), held) or node.find("StopIf") is not None:
+            return
+        if node.tag == "AvatarTransform":
+            settings = {s.attrib.get("name"): (s.text or "").strip() for s in node.findall("Set")}
+            if settings.get("armName") in pose and settings.get("armAngle"):
+                pose[settings["armName"]] = _safe_float(settings["armAngle"])
+        for child in node:
+            walk(child)
+
+    for rule in root.iterfind("RenderRules/Update"):
+        walk(rule)
+
+    options: dict[str, str] = {}
+    for group in root.iterfind(".//RenderOptions/*"):
+        if _state_holds(group.attrib.get("overrideOnState", ""), held):
+            options.update({s.attrib.get("name", ""): (s.text or "").strip().lower() for s in group.iter("Set")})
+    pose["front_arm_covers_item"] = options.get("RenderFrontArmInTheFront") == "true"
+    pose["back_arm_covers_item"] = options.get("RenderBackArmInTheFront") == "true"
+    return pose
+
+
+def _turn(x: float, y: float, degrees: float) -> tuple[float, float]:
+    """Rotate a screen vector (y down) clockwise."""
+    cos, sin = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    return x * cos - y * sin, x * sin + y * cos
+
+
+def _hand_placement(
+    rule: ET.Element,
+    transforms: tuple[ET.Element, ...],
+    sprite_offset: tuple[int, int],
+    arm_pose: dict[str, Any],
+    mode: str,
+    held: dict[str, str],
+) -> tuple[int, int, float]:
+    """Where a hand sprite sits relative to the avatar center, and its clockwise angle, once it follows the arm.
+
+    A punching item is not turned: its art already points at the target on the right.
+    """
+    shoulder_x, shoulder_y = SHOULDERS[rule.tag]
+    slot_x, slot_y = HAND_SLOT_ORIGINS[rule.tag]
+    slot = rule.attrib.get("value", "")
+    grip = _parse_float_pair(slot, (slot_x - shoulder_x, slot_y - shoulder_y)) if "," in slot else (slot_x - shoulder_x, slot_y - shoulder_y)
+    aims_at_target = mode == "PUNCH"
+    angle = 0.0 if aims_at_target or slot == "useWorldPos" else arm_pose[ARM_OF_HAND_RULE[rule.tag]]
+    dx, dy = _turn(*grip, angle)
+    x, y = shoulder_x + dx, shoulder_y + dy
+    for transform in transforms:
+        if not _state_holds(transform.attrib.get("onState", ""), held):
+            continue
+        if transform.tag == "Translate":
+            dx, dy = _turn(*_parse_float_pair(transform.text, (0.0, 0.0)), angle)
+            x, y = x + dx, y + dy
+        elif not aims_at_target and (rotation := _RE_Z_ROTATION.fullmatch(transform.text or "")):
+            turn = float(rotation[1])
+            angle = turn if transform.attrib.get("forceValue") == "true" else angle + turn
+    dx, dy = _turn(*sprite_offset, angle)
+    return round(x + dx), round(y + dy), angle % 360
+
+
+def _surroundings_stand_on_ground(rules: ET.Element) -> bool:
+    """True if a sprite around the avatar rests its bottom edge on the anchor, which then has to be the ground."""
+    surroundings = [rule for rule in rules if rule.tag in SURROUNDING_RULES]
+    if any(rule.attrib.get("value") == "playerCenter" for rule in surroundings):
+        return False
+    return any(
+        sprite.attrib.get("alignment") == "DOWN_CENTER"
+        and 0 <= _parse_int_pair(sprite.attrib.get("offset"), (0, 0))[1] <= GROUND_CONTACT_PX
+        for rule in surroundings
+        for sprite in rule.iter("SpriteRender")
+    )
+
+
 def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
     """Deep-parse any Growtopia `ItemRenderer` XML across all 345+ variants."""
     raw = xml_path.read_text(encoding="utf-8", errors="replace")
@@ -336,15 +443,20 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
     # 4. Collect RenderRules: walk recursively propagating <Group onState="..."> AND <StopIf> style/variant guards!
     render_layers: list[dict[str, Any]] = []
     ps_stage_from_rules: dict[str, tuple[str, str]] = {}
+    held_states = {mode: _states_held_in(root, mode) for mode in ACTION_OF_MODE}
+    arm_poses = {mode: _parse_arm_pose(root, mode, held) for mode, held in held_states.items()}
     rr = root.find("RenderRules")
     if rr is not None:
+        grounded = _surroundings_stand_on_ground(rr)
+
         def _walk_rule(
             node: ET.Element,
-            rtag: str,
+            rule: ET.Element,
             inherited_state: str = "",
             inherited_variant: str = "",
-            origin: tuple[int, int] = (0, 0),
+            hand_transforms: tuple[ET.Element, ...] = (),
         ) -> None:
+            rtag = rule.tag
             local_variant = _extract_variant_from_stopif(node) or inherited_variant
             for ch in node:
                 cur_state = ch.attrib.get("onState") or ch.attrib.get("onAction") or inherited_state
@@ -352,10 +464,8 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
                     ps_name = ch.attrib.get("name", "")
                     if ps_name:
                         ps_stage_from_rules.setdefault(ps_name, (rtag, cur_state))
-                elif ch.tag == "Translate":
-                    if rtag in HAND_SLOT_ORIGINS and not ch.attrib.get("onState"):
-                        tx, ty = _parse_int_pair(ch.text, (0, 0))
-                        origin = (origin[0] + tx, origin[1] + ty)
+                elif ch.tag in ("Translate", "Rotate"):
+                    hand_transforms += (ch,)
                 elif ch.tag == "SpriteRender":
                     sname = ch.attrib.get("name", "")
                     if sname and sname in sprites:
@@ -368,11 +478,21 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
                             or ch.attrib.get("alignmentLeft")
                             or "CENTER"
                         ).upper()
+                        placements: dict[str, tuple[int, int, float]] = {}
+                        if rtag in HAND_SLOT_ORIGINS:
+                            placements = {
+                                mode: _hand_placement(rule, hand_transforms, (ox, oy), arm_poses[mode], mode, held_states[mode])
+                                for mode in ACTION_OF_MODE
+                            }
+                            ox, oy, _ = placements["IDLE"]
+                        elif rtag in SURROUNDING_RULES and grounded:
+                            oy += FEET_Y
                         render_layers.append({
                             "rule": rtag,
                             "order": LAYER_ORDER.get(rtag, 50),
                             "sprite": sname,
-                            "offset": (origin[0] + ox, origin[1] + oy),
+                            "offset": (ox, oy),
+                            "placements": placements,
                             "flip_x": fx != 0,
                             "flip_y": fy != 0,
                             "scale": (max(0.25, min(2.5, sx)), max(0.25, min(2.5, sy))),
@@ -381,12 +501,10 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
                             "variant": local_variant,
                         })
                 elif ch.tag != "StopIf":
-                    _walk_rule(ch, rtag, cur_state, local_variant, origin)
+                    _walk_rule(ch, rule, cur_state, local_variant, hand_transforms)
 
         for rule in rr:
-            _walk_rule(
-                rule, rule.tag, rule.attrib.get("onState", ""), "", HAND_SLOT_ORIGINS.get(rule.tag, (0, 0))
-            )
+            _walk_rule(rule, rule, rule.attrib.get("onState", ""))
     render_layers.sort(key=lambda ly: ly["order"])
 
     # 5. ParticleSystems (enriched with RenderRules stage triggers!)
@@ -448,6 +566,7 @@ def parse_item_renderer_full(xml_path: Path) -> dict[str, Any]:
         "render_options": render_options,
         "particles": particles,
         "render_layers": render_layers,
+        "arm_poses": arm_poses,
         "states": states,
     }
 
@@ -795,6 +914,22 @@ def _resolve_states(layers: list[dict[str, Any]], mode: str) -> tuple[list[dict[
     return candidates, {m: min(vals, key=lambda v: _state_rank(m, v, mode)) for m, vals in values.items()}
 
 
+def is_punch_anim(anim: dict[str, Any]) -> bool:
+    text = (anim["name"] + anim["play_on_state"]).lower()
+    if "punch.no" in anim["play_on_state"].lower():
+        return False
+    return any(k in text for k in ("punch.yes", "a_punch", "attack", "fire", "shoot")) or any(
+        _is_punching(machine, value) for machine, value in _state_tokens(anim["play_on_state"])
+    )
+
+
+def move_label(anim: dict[str, Any]) -> str:
+    """Panel caption for a movement animation, e.g. `JUMP`; one shared by several states is named after its movement."""
+    values = [value for _, value in _state_tokens(anim["play_on_state"])]
+    moving = [value for value in values if any(word in value for word in ACTIVE_STATE_WORDS["MOVE"])]
+    return ((moving or values)[-1:] or [anim["name"].replace("a_", "")])[0].upper()
+
+
 def select_active_layers(layers: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
     """Layers visible in `mode`, with every state machine held in exactly one state."""
     candidates, current = _resolve_states(layers, mode)
@@ -836,6 +971,23 @@ def _aligned_top_left(ox: int, oy: int, w: int, h: int, alignment: str) -> tuple
     else:
         y0 = oy - h // 2
     return x0, y0
+
+
+def layer_placement(layer: dict[str, Any], mode: str) -> tuple[int, int, float]:
+    """Offset from the avatar center and clockwise angle of a layer in `mode`."""
+    return (layer.get("placements") or {}).get(mode) or (*layer["offset"], 0.0)
+
+
+def place_sprite(
+    img: Image.Image, ox: int, oy: int, alignment: str, angle: float
+) -> tuple[Image.Image, int, int]:
+    """Turn a sprite around its anchor point and return it with its top-left corner."""
+    x0, y0 = _aligned_top_left(ox, oy, img.width, img.height, alignment)
+    if not angle:
+        return img, x0, y0
+    dx, dy = _turn(x0 + img.width / 2 - ox, y0 + img.height / 2 - oy, angle)
+    turned = img.rotate(-angle, resample=Image.Resampling.NEAREST, expand=True)
+    return turned, round(ox + dx - turned.width / 2), round(oy + dy - turned.height / 2)
 
 
 def _compose_layers_native(
@@ -894,7 +1046,7 @@ def _compose_layers_native(
             alpha_p = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(phase * math.tau))
             sp_img = _tint_alpha(sp_img, alpha_p)
 
-        ox, oy = ly["offset"]
+        ox, oy, angle = layer_placement(ly, mode)
         align = ly.get("alignment") or "CENTER"
 
         if has_wearable and has_pet and ly["rule"] == "RenderPet" and ox == 0 and oy == 0:
@@ -903,8 +1055,7 @@ def _compose_layers_native(
         if len(sprite_flips.get(sname, set())) == 2 and align == "CENTER" and ox == 0:
             ox = (-sp_img.width // 2 + 2) if not ly["flip_x"] else (sp_img.width // 2 - 2)
 
-        x0, y0 = _aligned_top_left(ox, oy, sp_img.width, sp_img.height, align)
-        drawn.append((sp_img, x0, y0))
+        drawn.append(place_sprite(sp_img, ox, oy, align, angle))
 
     if not drawn:
         if fallback_img is not None and _is_non_empty(fallback_img, min_pixels=4):
@@ -1217,8 +1368,7 @@ def render_renderer_gif(
     punch_anims = [
         a for a in animations
         if a["sprite"] in primary_names
-        and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("punch.yes", "a_punch", "attack", "fire", "shoot"))
-        and "punch.no" not in a["play_on_state"].lower()
+        and is_punch_anim(a)
     ]
     other_primary = [a for a in animations if a["sprite"] in primary_names and a not in idle_anims and a not in move_anims and a not in punch_anims]
     if not idle_anims and other_primary:
@@ -1379,7 +1529,7 @@ def render_renderer_gif(
     if move_anims:
         move_by_sp: dict[str, list[tuple[tuple[int, int], str]]] = {}
         for a in move_anims:
-            lbl = (a["play_on_state"].split(".")[-1] or a["name"].replace("a_", "")).upper()[:14]
+            lbl = move_label(a)[:14]
             for fxy in a["frames"]:
                 move_by_sp.setdefault(a["sprite"], []).append((fxy, lbl))
         move_sps_set = set(move_by_sp.keys())
@@ -1413,7 +1563,7 @@ def render_renderer_gif(
             bob = int(round(math.sin(phase * math.tau) * 5))
             shifted = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
             shifted.alpha_composite(im, (0, max(-10, min(10, bob))))
-            return shifted, f"MOVE · {sub}"
+            return shifted, "MOVE" if sub == "MOVE" else f"MOVE · {sub}"
 
         stages.append({"label": "MOVE / ACTION", "accent": (134, 239, 172, 230), "render": render_move})
 

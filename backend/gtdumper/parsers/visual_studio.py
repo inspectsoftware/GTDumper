@@ -14,11 +14,12 @@ from PIL import Image, ImageDraw
 
 from .item_animator import (
     LAYER_ORDER,
-    _aligned_top_left,
+    layer_placement,
     _crop_rect,
     _is_non_empty,
     _tint_alpha,
     parse_item_renderer_full,
+    place_sprite,
     select_active_layers,
 )
 from .rttex import crop_sprite_cell, guess_cell_size
@@ -120,14 +121,30 @@ def _extract_static_wearable(
     return cell
 
 
+ARM_SPRITE_SHOULDER = (3, 1)
+
+
+def _turn_arm(arm: Image.Image, dx: int, dy: int, angle: float) -> tuple[Image.Image, int, int]:
+    """Swing an arm sprite clockwise around its shoulder."""
+    if not angle:
+        return arm, dx, dy
+    reach = max(arm.size)
+    around_shoulder = Image.new("RGBA", (2 * reach + 1, 2 * reach + 1), (0, 0, 0, 0))
+    around_shoulder.paste(arm, (reach - ARM_SPRITE_SHOULDER[0], reach - ARM_SPRITE_SHOULDER[1]))
+    turned = around_shoulder.rotate(-angle, resample=Image.Resampling.NEAREST)
+    return turned, dx + ARM_SPRITE_SHOULDER[0] - reach, dy + ARM_SPRITE_SHOULDER[1] - reach
+
+
 def _build_avatar_layers(
     load_sheet: Callable[[str], Image.Image | None],
     has_shirt: bool = False,
     has_shoes: bool = False,
     skin: tuple[int, int, int] = DEFAULT_SKIN_RGB,
+    arm_pose: dict[str, Any] | None = None,
 ) -> list[tuple[int, Image.Image, int, int]]:
     """Build pixel-accurate layered Growtopia character parts as `(z_order, img, dx_rel, dy_rel)`
     relative to the 32x32 avatar top-left so Shirts/Pants/Shoes/Wings/Hand items interleave accurately!"""
+    arm_pose = arm_pose or {}
     head_sh = load_sheet("game/player_head.rttex")
     eyes_sh = load_sheet("game/player_eyes.rttex")
     arm_sh = load_sheet("game/player_arm.rttex")
@@ -139,7 +156,8 @@ def _build_avatar_layers(
         if arm_sh is not None:
             arm_raw = arm_sh.crop((0, 0, min(8, arm_sh.width), min(12, arm_sh.height)))
             back_rgb = (int(skin[0] * 0.92), int(skin[1] * 0.92), int(skin[2] * 0.92))
-            layers.append((42, _tint_skin(arm_raw, back_rgb), 21, 17))
+            back_arm = _turn_arm(_tint_skin(arm_raw, back_rgb), 21, 17, arm_pose.get("arm1Angle", 0.0))
+            layers.append((72 if arm_pose.get("back_arm_covers_item") else 42, *back_arm))
 
         # 2. Bare left + right feet at y=-1 so ankles (y=28) join legs (y=27) seamlessly
         if not has_shoes and feet_sh is not None:
@@ -159,7 +177,8 @@ def _build_avatar_layers(
         # 4. Front arm (left side IN FRONT of shirts/pants, directly behind held hand items!)
         if arm_sh is not None:
             arm_raw = arm_sh.crop((0, 0, min(8, arm_sh.width), min(12, arm_sh.height)))
-            layers.append((68, _tint_skin(arm_raw, skin), 6, 17))
+            front_arm = _turn_arm(_tint_skin(arm_raw, skin), 6, 17, arm_pose.get("arm2Angle", 0.0))
+            layers.append((71 if arm_pose.get("front_arm_covers_item") else 68, *front_arm))
         return layers
 
     # Clean procedural Growtopia-proportioned fallback silhouette if base sheets aren't extracted yet
@@ -233,7 +252,13 @@ def render_avatar_tryon_gif(
 
     has_shirt = any(int(e["item"].get("clothing_type") or 0) == 1 for e in equipped_entries)
     has_shoes = any(int(e["item"].get("clothing_type") or 0) == 3 and not e["rdata"] for e in equipped_entries)
-    avatar_layers = _build_avatar_layers(get_sheet, has_shirt=has_shirt, has_shoes=has_shoes)
+    hand_renderer = next((e["rdata"] for e in equipped_entries if e["rdata"] and e["slot_name"] == "Hand"), None)
+    avatar_layers = _build_avatar_layers(
+        get_sheet,
+        has_shirt=has_shirt,
+        has_shoes=has_shoes,
+        arm_pose=hand_renderer["arm_poses"]["IDLE"] if hand_renderer else None,
+    )
 
     # Native virtual stage: 160x120 around avatar origin (72, 72) so large wings + companion pets fit effortlessly!
     nat_w, nat_h = 160, 120
@@ -348,7 +373,7 @@ def render_avatar_tryon_gif(
                     if spn in pulse_set:
                         sp_img = _tint_alpha(sp_img, 0.45 + 0.55 * (0.5 + 0.5 * math.sin(phase * math.tau)))
 
-                    ox, oy = ly["offset"]
+                    ox, oy, angle = layer_placement(ly, "IDLE")
                     align = ly.get("alignment") or "CENTER"
                     if ly["rule"] == "RenderPet":
                         if spn in seen_sp:
@@ -367,7 +392,7 @@ def render_avatar_tryon_gif(
                         elif ly["rule"] == "RenderHat" and sp_img.height >= 28:
                             oy += 6
 
-                    x0, y0 = _aligned_top_left(ox, oy, sp_img.width, sp_img.height, align)
+                    sp_img, x0, y0 = place_sprite(sp_img, ox, oy, align, angle)
                     drawables.append((LAYER_ORDER.get(ly["rule"], ent["slot_order"]), sp_img, origin_x + x0, origin_y + y0))
             elif ent["static"] is not None and _is_non_empty(ent["static"], 4):
                 im = ent["static"]

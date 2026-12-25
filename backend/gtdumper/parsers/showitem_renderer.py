@@ -37,7 +37,11 @@ from .item_animator import (
     _is_non_empty,
     _scale_sprite,
     _tint_alpha,
+    is_punch_anim,
+    layer_placement,
     make_punch_renderer,
+    move_label,
+    place_sprite,
     plan_punch_fx,
     select_active_layers,
     select_state_anims,
@@ -186,7 +190,7 @@ def _compose_on_avatar(
         if spn in pulse_sprites:
             sp_img = _tint_alpha(sp_img, 0.45 + 0.55 * (0.5 + 0.5 * math.sin(phase * math.tau)))
 
-        ox, oy = ly["offset"]
+        ox, oy, angle = layer_placement(ly, mode)
         align = ly.get("alignment") or "CENTER"
         if len(sprite_flips.get(spn, set())) == 2 and align == "CENTER" and ox == 0:
             ox = (-sp_img.width // 2 + 2) if not ly["flip_x"] else (sp_img.width // 2 - 2)
@@ -198,7 +202,7 @@ def _compose_on_avatar(
         elif ly["rule"] == "RenderHat" and sp_img.height >= 28:
             oy += 6
 
-        x0, y0 = _aligned_top_left(ox, oy, sp_img.width, sp_img.height, align)
+        sp_img, x0, y0 = place_sprite(sp_img, ox, oy, align, angle)
         drawables.append((LAYER_ORDER.get(ly["rule"], 55), sp_img, cx + x0, cy + y0))
 
     # Optional floating companion pet alongside the avatar (e.g. "WINGS & PET" combined panel!)
@@ -273,10 +277,15 @@ def render_showitem_sheet_gif(
     is_wearable = int(item.get("action_type") or 0) == 20
     clothing_type = int(item.get("clothing_type") or 0)
     has_xml = bool(renderer_data and (renderer_data.get("sprites") or {}))
-    base_avatar = _build_avatar_layers(
-        get_sheet,
-        has_shirt=(is_wearable and clothing_type == 1),
-        has_shoes=(is_wearable and clothing_type == 3 and not has_xml),
+    arm_poses = (renderer_data or {}).get("arm_poses") or {}
+    base_avatar, moving_avatar = (
+        _build_avatar_layers(
+            get_sheet,
+            has_shirt=(is_wearable and clothing_type == 1),
+            has_shoes=(is_wearable and clothing_type == 3 and not has_xml),
+            arm_pose=arm_poses.get(mode),
+        )
+        for mode in ("IDLE", "MOVE")
     )
     icon_img = _load_official_icon(item, get_sheet)
     raw_cell = _extract_static_wearable(item, get_sheet) if is_wearable else None
@@ -356,8 +365,7 @@ def render_showitem_sheet_gif(
         punch_anims = [
             a for a in animations
             if a["sprite"] in primary_names
-            and any(k in (a["name"] + a["play_on_state"]).lower() for k in ("punch.yes", "a_punch", "attack", "fire", "shoot"))
-            and "punch.no" not in a["play_on_state"].lower()
+            and is_punch_anim(a)
         ]
         other_p = [a for a in animations if a["sprite"] in primary_names and a not in idle_anims and a not in move_anims and a not in punch_anims]
         if not idle_anims and other_p:
@@ -481,7 +489,7 @@ def render_showitem_sheet_gif(
         if move_anims:
             mv_by_sp: dict[str, list[tuple[tuple[int, int], str]]] = {}
             for a in move_anims:
-                lbl = (a["play_on_state"].split(".")[-1] or a["name"].replace("a_", "")).upper()[:12]
+                lbl = move_label(a)[:12]
                 for fxy in a["frames"]:
                     mv_by_sp.setdefault(a["sprite"], []).append((fxy, lbl))
             mv_sps = set(mv_by_sp.keys())
@@ -503,10 +511,10 @@ def render_showitem_sheet_gif(
                 is_air = any(k in sub.lower() for k in ("jump", "fly", "fall"))
                 hop = -int(round(math.sin(ph_t * math.pi) * 3)) if is_air else 0
                 if is_wearable and wearable_layers:
-                    im = _compose_on_avatar(base_avatar, mv_ly, sprites, grab, ov, pulse_sprites, ph_t, "MOVE", pw, ph, bob_px=hop, locked_canvas=(108, 70))
+                    im = _compose_on_avatar(moving_avatar, mv_ly, sprites, grab, ov, pulse_sprites, ph_t, "MOVE", pw, ph, bob_px=hop)
                 else:
                     im = _compose_layers_onto_tile(mv_ly, sprites, grab, ov, pulse_sprites, ph_t, "MOVE", pw, ph, 3, fallback_img=raw_cell, locked_bounds=mv_lb)
-                return im, f"MOVE · {sub}"
+                return im, "MOVE" if sub == "MOVE" else f"MOVE · {sub}"
             stages.append({"label": "MOVE / JUMP", "accent": (134, 239, 172, 235), "render": _r_mv})
 
         # 5. PUNCH FX (pet or item firing beam/projectile!)
