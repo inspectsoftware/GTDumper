@@ -34,7 +34,7 @@ flowchart LR
 
 ## How a leak is found
 
-1. `cdn_hunter` follows the official installer link to the live build ID. IDs have the form `0DDMMYYYY` plus one digit, so it also probes IDs around today's date.
+1. `cdn_hunter` follows the official installer link to the live build ID. IDs are an upload date typed by hand plus one digit (`0171220264`, `181220260`, `1712020261`), so it also probes the known spellings of the dates around today. A few IDs follow no date at all; add those under custom buckets in the **watchers** view.
 2. For each build it finds, it downloads changed sprite sheets and GameData. It also asks for the next sheet number, such as `tiles_page19`, to catch new pages.
 3. `sprite_diff` compares each sheet with the local install or the last copy seen, one cell at a time (32×32 pixels for most sheets).
 4. A new cell that no item in `items.dat` uses is stored as `UNRELEASED_PRE_RELEASE`.

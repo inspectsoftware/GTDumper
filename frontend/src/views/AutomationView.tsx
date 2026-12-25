@@ -70,7 +70,7 @@ export const AutomationView: React.FC = () => {
               enableKey: 'watch_cdn_enabled',
               intervalKey: 'cdn_hunt_interval_s',
               title: 'cdn hunter',
-              desc: '0DDMMYYYY[0-9] staging buckets, n+1 sheets, 32x32 pixel diffs',
+              desc: 'staging buckets named by date, n+1 sheets, 32x32 pixel diffs',
             },
             {
               enableKey: 'watch_telemetry_enabled',

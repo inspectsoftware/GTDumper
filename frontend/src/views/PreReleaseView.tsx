@@ -108,7 +108,7 @@ export const PreReleaseView: React.FC<PreReleaseViewProps> = ({ onOpenSheet, onO
           <Btn onClick={runHunt} disabled={hunting} active={hunting}>
             {hunting ? <span className="cursor-blink">hunting cdn </span> : 'run cdn hunt'}
           </Btn>
-          <span className="text-[12px] text-dim">probes 0098/0DDMMYYYY[0-9] buckets, diffs 32x32 cells vs baseline</span>
+          <span className="text-[12px] text-dim">probes 0098/ buckets named by date, diffs 32x32 cells vs baseline</span>
         </div>
         <div className="flex flex-wrap gap-2 border-t border-line pt-2">
           {[

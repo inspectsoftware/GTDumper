@@ -1,7 +1,7 @@
 """Pre-Release Akamai CDN Bucket Hunter, N+1 Sprite Sheet Prober & Live Asset Differ.
 
 Exploits Ubisoft's real Growtopia CDN pattern (`https://ubistatic-a.akamaihd.net/0098/<BUCKET_ID>/`)
-where `<BUCKET_ID>` follows `0` + `DDMMYYYY` + `<channel 0..9>` (e.g. `0171220264`, `0171220260`).
+where `<BUCKET_ID>` is a hand-typed upload date plus one digit (e.g. `0171220264`, `181220260`, `1712020261`).
 
 Capabilities:
 1. Proactively hunts upcoming / staging / unannounced CDN buckets BEFORE `growtopiagame.com` switches.
@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -92,13 +92,31 @@ GAMEDATA_WATCHLIST: list[str] = [
 ]
 
 
+def bucket_ids_for_day(day: date) -> list[str]:
+    spellings = (
+        f"0{day:%d%m%Y}",
+        f"{day:%d%m%Y}",
+        f"{day:%d%m}0{day:%Y}",
+        f"0{day:%d}{day.month}{day:%Y}",
+        f"0{day:%Y%m%d}",
+    )
+    return [f"{spelling}{channel}" for spelling in dict.fromkeys(spellings) for channel in range(10)]
+
+
+def _day_of_live_bucket(live_bucket: str) -> date | None:
+    try:
+        return datetime.strptime(live_bucket[:9], "0%d%m%Y").date()
+    except ValueError:
+        return None
+
+
 def generate_candidate_bucket_ids(
     live_bucket: str = "",
     days_back: int = 3,
     days_forward: int = 2,
     extra_ids: list[str] | None = None,
 ) -> list[str]:
-    """Generate candidate `0DDMMYYYY<channel>` Akamai bucket IDs around today & live bucket."""
+    """Generate candidate Akamai bucket IDs around today & live bucket."""
     candidates: list[str] = []
     seen: set[str] = set()
 
@@ -109,18 +127,14 @@ def generate_candidate_bucket_ids(
 
     if live_bucket:
         add(live_bucket)
-        # If live_bucket matches 0DDMMYYYYc, probe all channels 0..9 on that exact date first
-        if len(live_bucket) == 10 and live_bucket.startswith("0") and live_bucket.isdigit():
-            stem = live_bucket[:9]
-            for ch in range(10):
-                add(f"{stem}{ch}")
+        live_day = _day_of_live_bucket(live_bucket)
+        for bid in bucket_ids_for_day(live_day) if live_day else ():
+            add(bid)
 
     today = datetime.now(timezone.utc).date()
     for delta in range(days_forward, -days_back - 1, -1):
-        d = today + timedelta(days=delta)
-        prefix = f"0{d.day:02d}{d.month:02d}{d.year:04d}"
-        for ch in (0, 4, 1, 2, 3, 5, 6, 7, 8, 9):
-            add(f"{prefix}{ch}")
+        for bid in bucket_ids_for_day(today + timedelta(days=delta)):
+            add(bid)
 
     for bid in extra_ids or []:
         add(bid.strip())
