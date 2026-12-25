@@ -87,6 +87,7 @@ Set `PYTHONPATH` to `backend` first, as above.
 | `python -m gtdumper diff-binary old.apk new.apk` | Compare two client builds |
 | `python -m gtdumper diff-gamedata old_dir new_dir` | Compare two `GameData` folders |
 | `python -m gtdumper push` | Send your local `items.dat` and cache changes to a hosted server |
+| `python -m gtdumper night-check` | Windows: log Growtopia in once, push the new files, and hibernate again if a scheduled task woke the PC |
 
 ## Discord bot
 

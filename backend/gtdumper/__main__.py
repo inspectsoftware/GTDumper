@@ -85,6 +85,9 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("push", help="Watch the local items.dat and push every new version to PUSH_URL")
 
+    p_night = sub.add_parser("night-check", help="Log Growtopia in once, push what it downloads, hibernate if the PC was woken for it")
+    p_night.add_argument("--even-if-in-use", action="store_true", help="Run now although someone is using the PC")
+
     p_init = sub.add_parser("init", help="Bootstrap DB with local install + live telemetry + CDN pre-release hunt")
     p_init.add_argument("--days-back", type=int, default=2)
     p_init.add_argument("--days-forward", type=int, default=1)
@@ -119,13 +122,19 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.cmd == "serve":
         cmd_serve(args)
-    elif args.cmd == "push":
+    elif args.cmd in ("push", "night-check"):
         if not (cfg.push_url and cfg.ingest_key and cfg.gt_dir):
-            sys.exit("push needs PUSH_URL and INGEST_KEY in .env and a local Growtopia install")
+            sys.exit(f"{args.cmd} needs PUSH_URL and INGEST_KEY in .env and a local Growtopia install")
+        if args.cmd == "night-check" and sys.platform != "win32":
+            sys.exit("night-check only works on Windows")
         cfg.ensure_dirs()
         logging.basicConfig(
             filename=cfg.data_dir / "push.log", level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
         )
+        if args.cmd == "night-check":
+            from .trackers.night_check import run_night_check
+
+            sys.exit(0 if run_night_check(cfg, cfg.gt_dir, args.even_if_in_use) else 1)
         asyncio.run(push_items_forever(cfg, cfg.gt_dir / "cache" / "items.dat"))
     elif args.cmd == "init":
         asyncio.run(_run_init(cfg, args.days_back, args.days_forward))

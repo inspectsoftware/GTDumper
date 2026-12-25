@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -19,6 +20,8 @@ log = logging.getLogger("gtdumper.push")
 
 HOTFIX_ALLOWED_ROOTS = ("GameData/", "game/", "interface/", "audio/")
 MAX_HOTFIX_FILE_BYTES = 12 * 1024 * 1024
+MIN_ITEMS_DAT_BYTES = 6
+SETTLE_S = 2
 
 
 def _collect_hotfix_files(cache_dir: Path) -> dict[str, Path]:
@@ -117,39 +120,50 @@ async def push_telemetry_once(config: Config, session: aiohttp.ClientSession | N
             await sess.close()
 
 
-async def push_items_forever(config: Config, items_path: Path) -> None:
-    url = config.push_url.rstrip("/") + "/api/ingest/items-dat"
-    headers = {"Authorization": f"Bearer {config.ingest_key}"}
+async def push_items_dat(config: Config, items_path: Path, session: aiohttp.ClientSession) -> bool:
     state_file = config.data_dir / "last_pushed_items.sha"
     pushed = state_file.read_text(encoding="utf-8").strip() if state_file.exists() else ""
-    cache_dir = items_path.parent
-    last_tel_push = 0.0
+    if not items_path.exists() or sha256_file(items_path) == pushed:
+        return True
+    before = sha256_file(items_path)
+    await asyncio.sleep(SETTLE_S)
+    data = items_path.read_bytes()
+    if len(data) < MIN_ITEMS_DAT_BYTES or hashlib.sha256(data).hexdigest() != before:
+        return False
+    url = config.push_url.rstrip("/") + "/api/ingest/items-dat"
+    async with session.post(url, data=data, headers={"Authorization": f"Bearer {config.ingest_key}"}) as resp:
+        body = await resp.text()
+        if resp.status != 200:
+            log.warning("push rejected (HTTP %s): %s", resp.status, body[:300])
+            return False
+    state_file.write_text(before, encoding="utf-8")
+    log.info("pushed items.dat %s: %s", before[:12], body)
+    return True
 
-    log.info("items + hotfix + telemetry pusher started (watching %s -> %s, last=%s)", cache_dir, url, pushed[:12] or "none")
+
+async def push_changed_files(config: Config, items_path: Path, session: aiohttp.ClientSession) -> bool:
+    items_ok = await push_items_dat(config, items_path, session)
+    cache = await push_cache_once(config, items_path.parent, session=session) if items_path.parent.is_dir() else {"ok": True}
+    return items_ok and bool(cache["ok"])
+
+
+async def push_once(config: Config, items_path: Path) -> bool:
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as session:
+            return await push_changed_files(config, items_path, session)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        log.warning("push failed: %s", e)
+        return False
+
+
+async def push_items_forever(config: Config, items_path: Path) -> None:
+    last_tel_push = 0.0
+    log.info("items + hotfix + telemetry pusher started (watching %s -> %s)", items_path.parent, config.push_url)
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as session:
         while True:
             try:
-                if items_path.exists():
-                    sha1 = sha256_file(items_path)
-                    if sha1 != pushed:
-                        # Wait briefly and re-hash so we never upload while Growtopia is mid-write
-                        await asyncio.sleep(2)
-                        data = items_path.read_bytes()
-                        sha2 = sha256_file(items_path)
-                        if sha2 == sha1 and len(data) >= 6:
-                            async with session.post(url, data=data, headers=headers) as resp:
-                                body = await resp.text()
-                                if resp.status == 200:
-                                    pushed = sha2
-                                    state_file.write_text(pushed, encoding="utf-8")
-                                    log.info("pushed items.dat %s: %s", sha2[:12], body)
-                                else:
-                                    log.warning("push rejected (HTTP %s): %s", resp.status, body[:300])
-
-                # Also sync any new/modified Growtopia hotfix cache assets (ItemRenderers, game/pets, wings, store_buttons!)
-                if cache_dir.is_dir():
-                    await push_cache_once(config, cache_dir, session=session)
+                await push_changed_files(config, items_path, session)
 
                 # Push live residential telemetry every 120s (gives Railway real players, WOTD, live CDN bucket & 24h chart!)
                 now = asyncio.get_running_loop().time()
